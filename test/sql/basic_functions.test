@@ -1,0 +1,54 @@
+# name: test/sql/basic_functions.test
+# description: Test basic extension functions without RLS
+# group: [quack]
+
+require quack
+
+# Test basic quack function
+query I
+SELECT quack('hello world');
+----
+🦆 Quack! hello world 🦆
+
+# Test with NULL
+query I
+SELECT quack(NULL);
+----
+NULL
+
+# Test with empty string
+query I
+SELECT quack('');
+----
+🦆 Quack!  🦆
+
+# Test RLS management functions exist and work
+statement ok
+CREATE TABLE test_users (id INTEGER, name VARCHAR, dept INTEGER);
+
+statement ok
+INSERT INTO test_users VALUES (1, 'Alice', 10), (2, 'Bob', 20);
+
+# Test enable_rls function
+query I
+SELECT enable_rls('main', 'test_users');
+----
+true
+
+# Test create_policy function
+query I
+SELECT create_policy('test_policy', 'test_users', 'dept = 10');
+----
+true
+
+# Test drop_policy function
+query I
+SELECT drop_policy('test_policy', 'test_users');
+----
+true
+
+# Test disable_rls function
+query I
+SELECT disable_rls('main', 'test_users');
+----
+true
