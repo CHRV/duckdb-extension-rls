@@ -51,7 +51,8 @@ Named parameters of `create_policy`:
   (`permissive=false`) are AND-ed on top, exactly as in PostgreSQL.
 - `command` (default `'ALL'`) - one of `ALL`, `SELECT`, `INSERT`, `UPDATE`, `DELETE`. A policy only
   applies to the command it names.
-- `with_check` - the expression new rows must satisfy. **Stored but not yet enforced**, see below.
+- `with_check` - the expression new rows must satisfy on INSERT and UPDATE. When omitted, the
+  `using_expr` is used, so a policy cannot write a row it would then hide.
 
 ### Identity
 
@@ -76,13 +77,18 @@ The predicate applied to a scan is
 (permissive_1 OR permissive_2 OR ...) AND restrictive_1 AND restrictive_2 AND ...
 ```
 
-restricted to the policies whose `command` matches the statement. It is **deny by default**:
+restricted to the policies whose `command` matches the statement. The same combination is applied
+to `WITH CHECK` when a row is written: an `INSERT` or `UPDATE` producing a row that does not satisfy
+it fails with `new row violates row-level security policy for table "..."`, and nothing is written.
+
+It is **deny by default**:
 
 - RLS enabled with no applicable policy denies every row.
 - A policy expression that cannot be parsed or bound is rejected when it is created, and fails the
   query if it stops binding later (say because a column was dropped). It never degrades into an
   unfiltered scan.
 - No identity configured means no rows for an identity-based policy.
+- RLS enabled with no policy covering `INSERT` rejects every insert.
 
 Policies live in the `DatabaseInstance` object cache, not in SQL tables, so no query can read or
 rewrite them - the management functions are the only way in. Changes follow the surrounding
@@ -104,15 +110,20 @@ transaction: a transaction sees its own policy changes immediately, `COMMIT` pub
 | `isolation.test` | Per-database and per-schema scoping, tamper resistance |
 | `queries.test` | Projections, aggregates, joins, subqueries, views, CTEs, CTAS, index scans |
 | `dml.test` | UPDATE / DELETE row visibility |
+| `write_check.test` | WITH CHECK on INSERT and UPDATE |
 
 The filter is keyed off the bound catalog entry rather than the scan function name, so index scans
 and scans into attached databases are covered as well.
 
 ## Known gaps
 
-- **`WITH CHECK` is not enforced.** `create_policy(..., with_check=...)` validates and stores the
-  expression, but `INSERT` and `UPDATE` do not yet check new rows against it, so an insert can add
-  a row the policy then hides. Pinned by the last section of `dml.test`.
+- **An `UPDATE` cannot be checked against a column it does not assign.** For a policy without an
+  explicit `WITH CHECK` this never comes up: the rows reaching the write already passed the read
+  filter built from the same policies, so if the statement assigns none of the columns those
+  policies read, the new row is allowed for the same reason the old one was, and no check is
+  needed. With an explicit `WITH CHECK`, which may be stricter than `USING`, the check always has
+  to be evaluated - and the old values of unassigned columns are not carried in the update plan, so
+  the statement is refused rather than checked incompletely. Include the column in the `SET` list.
 - **No roles.** There is a single identity (`rls_user`), no `TO role` clause and no role hierarchy.
 - **No `CREATE POLICY` syntax.** Policies are managed through functions; the PostgreSQL grammar
   would need a parser extension.

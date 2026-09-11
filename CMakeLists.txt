@@ -14,7 +14,8 @@ set(EXTENSION_SOURCES
     src/rls/rls_optimizer.cpp
     src/rls/policy_functions.cpp
     src/rls/policy_store.cpp
-    src/rls/policy_transaction.cpp)
+    src/rls/policy_transaction.cpp
+    src/rls/write_check.cpp)
 
 build_static_extension(${TARGET_NAME} ${EXTENSION_SOURCES})
 build_loadable_extension(${TARGET_NAME} " " ${EXTENSION_SOURCES})

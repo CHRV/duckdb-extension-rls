@@ -13,6 +13,7 @@
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "rls/policy_store.hpp"
 #include "rls/policy_transaction.hpp"
+#include "rls/write_check.hpp"
 
 namespace duckdb {
 
@@ -205,6 +206,7 @@ static void RLSOptimizerEntryPoint(OptimizerExtensionInput &input, unique_ptr<Lo
 	// No try/catch here on purpose: swallowing an error would turn a broken policy into an
 	// unfiltered table scan.
 	ApplyRLSToQueryPlan(input, plan, CommandForPlan(*plan));
+	ApplyRLSWriteChecks(input, plan);
 }
 
 RLSOptimizerExtension::RLSOptimizerExtension() {

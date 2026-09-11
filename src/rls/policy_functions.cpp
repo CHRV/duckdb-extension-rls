@@ -8,6 +8,8 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/extension_util.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "rls/policy_store.hpp"
 #include "rls/policy_transaction.hpp"
 
@@ -275,6 +277,53 @@ static void RLSListFunc(ClientContext &, TableFunctionInput &data, DataChunk &ou
 }
 
 //===--------------------------------------------------------------------===//
+// The WITH CHECK guard
+//===--------------------------------------------------------------------===//
+
+//! Evaluated as the predicate of a filter placed over the source of an INSERT or UPDATE. It lets
+//! every row through, or throws if the row would not be visible under the table's policies. A
+//! filter is used rather than an extra projection column so that the operator above keeps seeing
+//! exactly the columns it expects.
+static void RLSCheckGuardFunc(DataChunk &args, ExpressionState &, Vector &result) {
+	UnifiedVectorFormat allowed;
+	args.data[0].ToUnifiedFormat(args.size(), allowed);
+	auto allowed_data = UnifiedVectorFormat::GetData<bool>(allowed);
+
+	for (idx_t i = 0; i < args.size(); i++) {
+		auto idx = allowed.sel->get_index(i);
+		// NULL counts as a violation, the same way a NULL policy result hides a row on read.
+		if (!allowed.validity.RowIsValid(idx) || !allowed_data[idx]) {
+			// The table name is a constant argument, so row 0 always carries it.
+			throw PermissionException("new row violates row-level security policy for table \"%s\"",
+			                          args.data[1].GetValue(0).ToString());
+		}
+	}
+
+	result.SetVectorType(VectorType::FLAT_VECTOR);
+	auto result_data = FlatVector::GetData<bool>(result);
+	for (idx_t i = 0; i < args.size(); i++) {
+		result_data[i] = true;
+	}
+	FlatVector::Validity(result).SetAllValid(args.size());
+}
+
+static ScalarFunction GetRLSCheckGuardFunction() {
+	ScalarFunction guard("rls_check_guard", {LogicalType::BOOLEAN, LogicalType::VARCHAR}, LogicalType::BOOLEAN,
+	                     RLSCheckGuardFunc);
+	// Must not be folded away or hoisted out of the row loop: it exists for its side effect.
+	guard.stability = FunctionStability::VOLATILE;
+	return guard;
+}
+
+unique_ptr<Expression> MakeRLSCheckGuard(unique_ptr<Expression> predicate, const string &table_name) {
+	vector<unique_ptr<Expression>> arguments;
+	arguments.push_back(std::move(predicate));
+	arguments.push_back(make_uniq<BoundConstantExpression>(Value(table_name)));
+	return make_uniq<BoundFunctionExpression>(LogicalType::BOOLEAN, GetRLSCheckGuardFunction(), std::move(arguments),
+	                                          nullptr);
+}
+
+//===--------------------------------------------------------------------===//
 // rls_current_user()
 //===--------------------------------------------------------------------===//
 
@@ -338,6 +387,8 @@ void RegisterRLSFunctions(DatabaseInstance &instance) {
 
 	TableFunction rls_policies("rls_policies", {}, RLSListFunc, RLSPoliciesBind, RLSPoliciesInit);
 	ExtensionUtil::RegisterFunction(instance, rls_policies);
+
+	ExtensionUtil::RegisterFunction(instance, GetRLSCheckGuardFunction());
 
 	ScalarFunction current_user("rls_current_user", {}, LogicalType::VARCHAR, RLSCurrentUserFunc);
 	// VOLATILE on purpose. A CONSISTENT function gets folded into a constant while the policy is

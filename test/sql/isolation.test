@@ -120,8 +120,14 @@ DROP TABLE s2.t;
 statement ok
 CREATE TABLE s2.t (id INTEGER, dept INTEGER);
 
+# The inherited policy is in force straight away, so it also governs what may be written.
+statement error
+INSERT INTO s2.t VALUES (8, 10), (9, 20);
+----
+violates row-level security policy
+
 statement ok
-INSERT INTO s2.t VALUES (8, 10), (9, 20), (10, 30);
+INSERT INTO s2.t VALUES (8, 10);
 
 query II
 SELECT id, dept FROM s2.t ORDER BY id;
@@ -133,6 +139,9 @@ CALL drop_policy('dept_10_again', 's2.t');
 
 statement ok
 CALL disable_rls('s2.t');
+
+statement ok
+INSERT INTO s2.t VALUES (9, 20), (10, 30);
 
 query I
 SELECT count(*) FROM s2.t;

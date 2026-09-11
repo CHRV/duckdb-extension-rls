@@ -1,0 +1,234 @@
+#include "rls/write_check.hpp"
+
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/common/exception.hpp"
+#include "duckdb/common/unordered_set.hpp"
+#include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
+#include "duckdb/planner/expression/bound_constant_expression.hpp"
+#include "duckdb/planner/expression_iterator.hpp"
+#include "duckdb/planner/operator/logical_filter.hpp"
+#include "duckdb/planner/operator/logical_insert.hpp"
+#include "duckdb/planner/operator/logical_update.hpp"
+#include "rls/policy_functions.hpp"
+#include "rls/policy_store.hpp"
+#include "rls/policy_transaction.hpp"
+
+namespace duckdb {
+
+//===--------------------------------------------------------------------===//
+// Where the new row's column values come from
+//===--------------------------------------------------------------------===//
+
+//! One entry per logical table column: the expression yielding the value the row will hold, or
+//! null when the statement does not carry that column.
+struct NewRowLayout {
+	vector<unique_ptr<Expression>> values;
+};
+
+static NewRowLayout LayoutForInsert(LogicalInsert &insert, LogicalOperator &child) {
+	NewRowLayout layout;
+	auto &columns = insert.table.GetColumns();
+	layout.values.resize(columns.LogicalColumnCount());
+
+	auto bindings = child.GetColumnBindings();
+	for (auto &column : columns.Physical()) {
+		auto physical = column.Physical();
+		// An empty column_index_map is how the binder signals "all columns, by position".
+		idx_t child_index =
+		    insert.column_index_map.empty() ? physical.index : insert.column_index_map[physical];
+
+		if (child_index != DConstants::INVALID_INDEX && child_index < bindings.size()) {
+			layout.values[column.Logical().index] =
+			    make_uniq<BoundColumnRefExpression>(child.types[child_index], bindings[child_index]);
+		} else if (physical.index < insert.bound_defaults.size()) {
+			// Columns the statement leaves out take their DEFAULT, which is the value the row will
+			// actually hold, so that is what the check has to see.
+			layout.values[column.Logical().index] = insert.bound_defaults[physical.index]->Copy();
+		}
+	}
+	return layout;
+}
+
+static NewRowLayout LayoutForUpdate(LogicalUpdate &update, LogicalOperator &child) {
+	NewRowLayout layout;
+	auto &columns = update.table.GetColumns();
+	layout.values.resize(columns.LogicalColumnCount());
+
+	// The child produces the new value of each SET column, in the order of update.columns,
+	// followed by the row id. Columns the statement does not set keep their old value, which the
+	// child does not carry - those stay null here and are reported as unsupported.
+	auto bindings = child.GetColumnBindings();
+	for (idx_t i = 0; i < update.columns.size() && i < bindings.size(); i++) {
+		auto logical = columns.GetColumn(update.columns[i]).Logical().index;
+		layout.values[logical] = make_uniq<BoundColumnRefExpression>(child.types[i], bindings[i]);
+	}
+	return layout;
+}
+
+//===--------------------------------------------------------------------===//
+// Building the check predicate
+//===--------------------------------------------------------------------===//
+
+//! Replaces each column reference in a freshly bound policy expression with the expression that
+//! produces that column's new value.
+static void RewireOntoNewRow(unique_ptr<Expression> &expr, const vector<idx_t> &referenced_columns,
+                             const NewRowLayout &layout, TableCatalogEntry &table, const string &policy_name) {
+	if (expr->type == ExpressionType::BOUND_COLUMN_REF) {
+		auto &col_ref = expr->Cast<BoundColumnRefExpression>();
+		if (col_ref.binding.column_index >= referenced_columns.size()) {
+			throw InternalException("RLS check expression references an unmapped column binding");
+		}
+		auto logical_index = referenced_columns[col_ref.binding.column_index];
+		if (logical_index >= layout.values.size() || !layout.values[logical_index]) {
+			// Refusing is the safe answer: evaluating the check without this column would silently
+			// weaken it.
+			throw NotImplementedException(
+			    "RLS policy '%s' on table '%s' checks column '%s', which this statement does not "
+			    "provide a new value for. Include the column in the statement, or scope the policy "
+			    "to the commands it can be checked for.",
+			    policy_name, table.name, table.GetColumns().GetColumn(LogicalIndex(logical_index)).Name());
+		}
+		expr = layout.values[logical_index]->Copy();
+		return;
+	}
+	ExpressionIterator::EnumerateChildren(*expr, [&](unique_ptr<Expression> &child) {
+		RewireOntoNewRow(child, referenced_columns, layout, table, policy_name);
+	});
+}
+
+static unique_ptr<Expression> CombineWith(unique_ptr<Expression> left, unique_ptr<Expression> right,
+                                          ExpressionType conjunction) {
+	if (!left) {
+		return right;
+	}
+	if (!right) {
+		return left;
+	}
+	return make_uniq<BoundConjunctionExpression>(conjunction, std::move(left), std::move(right));
+}
+
+//! Combines the applicable WITH CHECK expressions the same way the read path combines USING:
+//! permissive OR-ed, restrictive AND-ed on top, and a constant FALSE when nothing grants the
+//! write.
+static unique_ptr<Expression> BuildCheckPredicate(ClientContext &context, const RLSTableState &state,
+                                                  RLSCommand command, TableCatalogEntry &table,
+                                                  const NewRowLayout &layout) {
+	auto column_names = table.GetColumns().GetColumnNames();
+	auto column_types = table.GetColumns().GetColumnTypes();
+
+	unique_ptr<Expression> permissive;
+	unique_ptr<Expression> restrictive;
+	bool has_permissive = false;
+
+	for (auto &policy : state.policies) {
+		if (!policy.AppliesTo(command)) {
+			continue;
+		}
+		// PostgreSQL falls back to the USING expression when a policy declares no WITH CHECK, so
+		// that a policy cannot be used to write rows it would then hide.
+		auto &expression = policy.check_expr.empty() ? policy.using_expr : policy.check_expr;
+		auto bound = BindRLSExpression(context, expression, table.name, column_names, column_types);
+		RewireOntoNewRow(bound.expression, bound.referenced_columns, layout, table, policy.name);
+
+		if (policy.permissive) {
+			has_permissive = true;
+			permissive =
+			    CombineWith(std::move(permissive), std::move(bound.expression), ExpressionType::CONJUNCTION_OR);
+		} else {
+			restrictive =
+			    CombineWith(std::move(restrictive), std::move(bound.expression), ExpressionType::CONJUNCTION_AND);
+		}
+	}
+
+	if (!has_permissive) {
+		return make_uniq<BoundConstantExpression>(Value::BOOLEAN(false));
+	}
+	return CombineWith(std::move(permissive), std::move(restrictive), ExpressionType::CONJUNCTION_AND);
+}
+
+//! For an UPDATE, the rows that reach the write have already passed the read filter, which was
+//! built from the very same set of policies. So when no policy declares an explicit WITH CHECK and
+//! the statement assigns none of the columns their USING expressions read, the new row satisfies
+//! the policies for exactly the reason the old one did, and there is nothing left to evaluate.
+//! This is what lets UPDATE touch unrelated columns without carrying the old values of the ones
+//! the policies depend on.
+static bool UpdateNeedsCheck(ClientContext &context, const RLSTableState &state, TableCatalogEntry &table,
+                             const LogicalUpdate &update) {
+	auto &columns = table.GetColumns();
+	auto column_names = columns.GetColumnNames();
+	auto column_types = columns.GetColumnTypes();
+
+	unordered_set<idx_t> assigned;
+	for (auto &physical : update.columns) {
+		assigned.insert(columns.GetColumn(physical).Logical().index);
+	}
+
+	for (auto &policy : state.policies) {
+		if (!policy.AppliesTo(RLSCommand::UPDATE)) {
+			continue;
+		}
+		// An explicit WITH CHECK can be stricter than USING, so passing the read filter says
+		// nothing about it and it always has to be evaluated.
+		if (!policy.check_expr.empty()) {
+			return true;
+		}
+		auto bound = BindRLSExpression(context, policy.using_expr, table.name, column_names, column_types);
+		for (auto referenced : bound.referenced_columns) {
+			if (assigned.count(referenced) > 0) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+//===--------------------------------------------------------------------===//
+// Rewriting the plan
+//===--------------------------------------------------------------------===//
+
+//! Inserts the guard between the write operator and its source. The guard is the predicate of a
+//! filter that passes every row, so the write operator's input shape is untouched.
+static void GuardWriteSource(ClientContext &context, LogicalOperator &write, TableCatalogEntry &table,
+                             unique_ptr<Expression> predicate) {
+	auto guard = MakeRLSCheckGuard(std::move(predicate), table.name);
+	auto filter = make_uniq<LogicalFilter>(std::move(guard));
+	filter->children.emplace_back(std::move(write.children[0]));
+	filter->ResolveOperatorTypes();
+	filter->EstimateCardinality(context);
+	write.children[0] = std::move(filter);
+}
+
+void ApplyRLSWriteChecks(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+	if (!plan) {
+		return;
+	}
+
+	if (plan->type == LogicalOperatorType::LOGICAL_INSERT || plan->type == LogicalOperatorType::LOGICAL_UPDATE) {
+		auto is_insert = plan->type == LogicalOperatorType::LOGICAL_INSERT;
+		auto &table = is_insert ? plan->Cast<LogicalInsert>().table : plan->Cast<LogicalUpdate>().table;
+
+		RLSTableState state;
+		if (!plan->children.empty() &&
+		    RLSTransactionState::Get(input.context)
+		        .TryGetEnabledState(input.context, RLSTableKeyFor(table), state)) {
+			if (is_insert || UpdateNeedsCheck(input.context, state, table, plan->Cast<LogicalUpdate>())) {
+				auto &child = *plan->children[0];
+				// Operator types are not resolved this early in optimization, and the layout needs
+				// the child's output types to build column references against it.
+				child.ResolveOperatorTypes();
+				auto layout = is_insert ? LayoutForInsert(plan->Cast<LogicalInsert>(), child)
+				                        : LayoutForUpdate(plan->Cast<LogicalUpdate>(), child);
+				auto command = is_insert ? RLSCommand::INSERT : RLSCommand::UPDATE;
+				auto predicate = BuildCheckPredicate(input.context, state, command, table, layout);
+				GuardWriteSource(input.context, *plan, table, std::move(predicate));
+			}
+		}
+	}
+
+	for (auto &child : plan->children) {
+		ApplyRLSWriteChecks(input, child);
+	}
+}
+
+} // namespace duckdb

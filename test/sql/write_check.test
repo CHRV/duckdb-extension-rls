@@ -1,0 +1,250 @@
+# name: test/sql/write_check.test
+# description: New rows are rejected when the table's policies would not allow them
+# group: [rls]
+
+require rls
+
+statement ok
+CREATE TABLE t (id INTEGER, dept INTEGER, tag VARCHAR);
+
+statement ok
+CALL enable_rls('t');
+
+statement ok
+CALL create_policy('dept_10', 't', 'dept = 10');
+
+# A policy with no WITH CHECK falls back to its USING expression, so it cannot be used to write a
+# row it would then hide.
+statement error
+INSERT INTO t VALUES (1, 20, 'x');
+----
+new row violates row-level security policy for table "t"
+
+statement ok
+INSERT INTO t VALUES (1, 10, 'x');
+
+query III
+SELECT id, dept, tag FROM t;
+----
+1	10	x
+
+# Only one of the rows in a multi-row insert has to violate the policy for the whole statement to
+# fail, and nothing is written.
+statement error
+INSERT INTO t VALUES (2, 10, 'y'), (3, 20, 'z');
+----
+new row violates row-level security policy
+
+statement ok
+CALL disable_rls('t');
+
+query I
+SELECT count(*) FROM t;
+----
+1
+
+statement ok
+CALL enable_rls('t');
+
+# Columns the statement leaves out take their DEFAULT, and the check sees that value.
+statement ok
+CREATE TABLE d (id INTEGER, dept INTEGER DEFAULT 20);
+
+statement ok
+CALL enable_rls('d');
+
+statement ok
+CALL create_policy('dept_10', 'd', 'dept = 10');
+
+statement error
+INSERT INTO d (id) VALUES (1);
+----
+new row violates row-level security policy for table "d"
+
+statement ok
+INSERT INTO d (id, dept) VALUES (1, 10);
+
+query II
+SELECT id, dept FROM d;
+----
+1	10
+
+# An explicit WITH CHECK replaces the USING expression for writes, which allows writing a row that
+# is then not visible - PostgreSQL behaves the same way.
+statement ok
+CREATE TABLE w (id INTEGER, dept INTEGER);
+
+statement ok
+CALL enable_rls('w');
+
+statement ok
+CALL create_policy('split', 'w', 'dept = 10', with_check='dept > 0');
+
+statement ok
+INSERT INTO w VALUES (1, 20);
+
+query I
+SELECT count(*) FROM w;
+----
+0
+
+statement error
+INSERT INTO w VALUES (2, -5);
+----
+new row violates row-level security policy for table "w"
+
+statement ok
+CALL disable_rls('w');
+
+query II
+SELECT id, dept FROM w;
+----
+1	20
+
+# Deny by default: with RLS on and no policy covering the command, nothing can be written.
+statement ok
+CREATE TABLE n (id INTEGER, dept INTEGER);
+
+statement ok
+CALL enable_rls('n');
+
+statement error
+INSERT INTO n VALUES (1, 10);
+----
+new row violates row-level security policy for table "n"
+
+# A policy scoped to SELECT grants nothing on INSERT.
+statement ok
+CALL create_policy('read_only', 'n', 'true', command='SELECT');
+
+statement error
+INSERT INTO n VALUES (1, 10);
+----
+new row violates row-level security policy for table "n"
+
+statement ok
+CALL create_policy('write_10', 'n', 'dept = 10', command='INSERT');
+
+statement ok
+INSERT INTO n VALUES (1, 10);
+
+statement error
+INSERT INTO n VALUES (2, 20);
+----
+new row violates row-level security policy for table "n"
+
+# Restrictive policies narrow what may be written, just as they narrow what may be read.
+statement ok
+CREATE TABLE r (id INTEGER, dept INTEGER);
+
+statement ok
+CALL enable_rls('r');
+
+statement ok
+CALL create_policy('any_dept', 'r', 'dept > 0');
+
+statement ok
+CALL create_policy('low_ids', 'r', 'id < 10', permissive=false);
+
+statement ok
+INSERT INTO r VALUES (1, 10);
+
+statement error
+INSERT INTO r VALUES (99, 10);
+----
+new row violates row-level security policy for table "r"
+
+# The check follows the session identity.
+statement ok
+CREATE TABLE docs (id INTEGER, owner VARCHAR);
+
+statement ok
+CALL enable_rls('docs');
+
+statement ok
+CALL create_policy('own_rows', 'docs', 'owner = rls_current_user()');
+
+statement error
+INSERT INTO docs VALUES (1, 'alice');
+----
+new row violates row-level security policy for table "docs"
+
+statement ok
+SET rls_user = 'alice';
+
+statement ok
+INSERT INTO docs VALUES (1, 'alice');
+
+statement error
+INSERT INTO docs VALUES (2, 'bob');
+----
+new row violates row-level security policy for table "docs"
+
+query II
+SELECT id, owner FROM docs;
+----
+1	alice
+
+# UPDATE: moving a row out of the policy is rejected.
+statement ok
+CREATE TABLE u (id INTEGER, dept INTEGER, tag VARCHAR);
+
+statement ok
+INSERT INTO u VALUES (1, 10, 'x'), (2, 20, 'x');
+
+statement ok
+CALL enable_rls('u');
+
+statement ok
+CALL create_policy('dept_10', 'u', 'dept = 10');
+
+statement error
+UPDATE u SET dept = 30;
+----
+new row violates row-level security policy for table "u"
+
+statement ok
+UPDATE u SET dept = 10;
+
+# Updating a column no policy reads needs no check: the row already passed the read filter and
+# nothing the policies depend on changed.
+statement ok
+UPDATE u SET tag = 'y';
+
+statement ok
+CALL disable_rls('u');
+
+query III
+SELECT id, dept, tag FROM u ORDER BY id;
+----
+1	10	y
+2	20	x
+
+# An explicit WITH CHECK is always evaluated, so an UPDATE has to carry the columns it reads.
+statement ok
+CREATE TABLE e (id INTEGER, dept INTEGER, tag VARCHAR);
+
+statement ok
+INSERT INTO e VALUES (1, 10, 'x');
+
+statement ok
+CALL enable_rls('e');
+
+statement ok
+CALL create_policy('checked', 'e', 'dept = 10', with_check='dept = 10');
+
+statement error
+UPDATE e SET tag = 'y';
+----
+does not provide a new value for
+
+statement ok
+UPDATE e SET tag = 'y', dept = 10;
+
+statement ok
+CALL disable_rls('e');
+
+query III
+SELECT id, dept, tag FROM e;
+----
+1	10	y

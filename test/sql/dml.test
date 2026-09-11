@@ -1,5 +1,5 @@
 # name: test/sql/dml.test
-# description: UPDATE and DELETE only touch visible rows; INSERT is not yet checked
+# description: UPDATE and DELETE only touch visible rows
 # group: [rls]
 
 require rls
@@ -66,25 +66,3 @@ SELECT id, dept FROM t ORDER BY id;
 ----
 3	20
 4	20
-
-# KNOWN GAP: WITH CHECK is stored but not enforced, so an INSERT may still add a row that the
-# policy hides afterwards. This test pins the current behaviour so that implementing the check
-# turns it red on purpose.
-statement ok
-CALL enable_rls('t');
-
-statement ok
-INSERT INTO t VALUES (99, 30, 'y');
-
-query I
-SELECT count(*) FROM t;
-----
-0
-
-statement ok
-CALL disable_rls('t');
-
-query I
-SELECT count(*) FROM t WHERE id = 99;
-----
-1
