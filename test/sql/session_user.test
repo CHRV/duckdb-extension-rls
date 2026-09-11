@@ -2,7 +2,7 @@
 # description: Policies driven by the rls_user session variable
 # group: [rls]
 
-require quack
+require rls
 
 statement ok
 CREATE TABLE docs (id INTEGER, owner VARCHAR, title VARCHAR);

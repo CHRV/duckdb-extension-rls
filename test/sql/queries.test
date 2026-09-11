@@ -2,7 +2,7 @@
 # description: The filter must survive projections, aggregates, joins, subqueries, views and CTEs
 # group: [rls]
 
-require quack
+require rls
 
 statement ok
 CREATE TABLE users (id INTEGER, name VARCHAR, department_id INTEGER, salary INTEGER);

@@ -2,7 +2,7 @@
 # description: Policy changes follow the surrounding transaction
 # group: [rls]
 
-require quack
+require rls
 
 statement ok
 CREATE TABLE t (id INTEGER, dept INTEGER);

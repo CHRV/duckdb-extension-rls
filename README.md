@@ -11,7 +11,7 @@ make          # or: GEN=ninja make
 ```
 
 This produces `./build/release/duckdb` with the extension pre-loaded, and the loadable binary at
-`./build/release/extension/quack/quack.duckdb_extension`.
+`./build/release/extension/rls/rls.duckdb_extension`.
 
 ## Usage
 

@@ -2,7 +2,7 @@
 # description: UPDATE and DELETE only touch visible rows; INSERT is not yet checked
 # group: [rls]
 
-require quack
+require rls
 
 statement ok
 CREATE TABLE t (id INTEGER, dept INTEGER, tag VARCHAR);

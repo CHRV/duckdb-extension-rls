@@ -2,17 +2,13 @@
 # description: Extension loads and applies a simple SELECT policy
 # group: [rls]
 
-require quack
+require rls
 
+# The extension registers its management and introspection functions.
 query I
-SELECT quack('hello world');
+SELECT count(DISTINCT function_name) FROM duckdb_functions() WHERE function_name IN ('enable_rls', 'disable_rls', 'create_policy', 'drop_policy', 'rls_tables', 'rls_policies', 'rls_current_user');
 ----
-🦆 Quack! hello world 🦆
-
-query I
-SELECT quack(NULL);
-----
-NULL
+7
 
 statement ok
 CREATE TABLE users (id INTEGER, name VARCHAR, department_id INTEGER, salary INTEGER);

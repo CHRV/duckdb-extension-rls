@@ -2,7 +2,7 @@
 # description: Permissive policies OR together, restrictive policies AND on top, per command
 # group: [rls]
 
-require quack
+require rls
 
 statement ok
 CREATE TABLE users (id INTEGER, name VARCHAR, dept INTEGER);

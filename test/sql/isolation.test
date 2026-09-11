@@ -2,7 +2,7 @@
 # description: Policies are scoped to one table in one database and are unreachable from SQL
 # group: [rls]
 
-require quack
+require rls
 
 statement ok
 ATTACH ':memory:' AS db2;
