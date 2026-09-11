@@ -138,9 +138,48 @@ transaction: a transaction sees its own policy changes immediately, `COMMIT` pub
 | `dml.test` | UPDATE / DELETE row visibility |
 | `syntax.test` | CREATE POLICY / ALTER TABLE statement forms |
 | `write_check.test` | WITH CHECK on INSERT and UPDATE |
+| `expressions.test` | What a policy expression may contain |
+| `subqueries.test` | Subqueries in USING, including correlated and nested RLS |
 
 The filter is keyed off the bound catalog entry rather than the scan function name, so index scans
 and scans into attached databases are covered as well.
+
+## What a policy expression may contain
+
+Any scalar expression over the table's own columns: arithmetic, boolean logic, `BETWEEN`, `IN`
+lists, `CASE`, `CAST`, string and regex functions, list functions and lambdas, plus session state
+through `rls_current_user()` and `getvariable()`.
+
+A `USING` expression may also contain a **subquery**, correlated or not, which is what makes the
+usual PostgreSQL membership pattern work:
+
+```sql
+CREATE POLICY member_can_read ON docs USING (
+    EXISTS (SELECT 1 FROM membership m
+            WHERE m.doc = docs.id AND m.member = rls_current_user()));
+```
+
+Those are applied differently from plain expressions. A subquery is turned into a join by DuckDB's
+binder, which has finished long before an optimizer extension runs, so an injected expression could
+never be flattened. Instead the scan is replaced with the plan the binder itself produces for
+`SELECT <the scan's columns> FROM <table> WHERE <the policy>`, wrapped in a projection that
+republishes the scan's original table index. The policy is bound in isolation from the calling
+query - it cannot reach the caller's tables, the same way a view body cannot.
+
+Two consequences worth knowing:
+
+- A policy reading **another** protected table sees that table's own policies.
+- A policy reading **its own** table does not: that scan is left unfiltered, because re-applying the
+  policy to the scan the policy introduced would not terminate.
+
+`WITH CHECK` cannot contain a subquery, and this is refused when the policy is declared. A row being
+written does not exist yet, so there is no scan for a subquery to be planned into. A policy whose
+`USING` holds a subquery and that declares no `WITH CHECK` therefore refuses writes, naming itself;
+give it an explicit subquery-free `WITH CHECK` to allow them. Reads are unaffected, and an `UPDATE`
+touching no column the policy reads still goes through.
+
+Aggregates, window functions, prepared parameters, and references to another table outside a
+subquery are refused when the policy is declared - as they are in PostgreSQL.
 
 ## Known gaps
 
@@ -162,7 +201,7 @@ and scans into attached databases are covered as well.
 - **A prepared statement does not pick up policy changes.** The identity is re-read on every
   execution, but the set of policies is baked into the cached plan; DuckDB only re-plans when the
   catalog version changes and an extension cannot bump it. Re-prepare after changing policies.
-- **No subqueries in policy expressions.** A policy is bound against its own table only.
+- **No subqueries in `WITH CHECK`**, for the reason given above.
 
 ## Running the tests
 

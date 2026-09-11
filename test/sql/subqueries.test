@@ -1,0 +1,256 @@
+# name: test/sql/subqueries.test
+# description: Subqueries in a policy's USING expression
+# group: [rls]
+
+require rls
+
+statement ok
+CREATE TABLE docs (id INTEGER, title VARCHAR, owner VARCHAR);
+
+statement ok
+INSERT INTO docs VALUES (1, 'a', 'alice'), (2, 'b', 'bob'), (3, 'c', 'alice');
+
+statement ok
+CREATE TABLE membership (doc INTEGER, member VARCHAR);
+
+statement ok
+INSERT INTO membership VALUES (1, 'alice'), (2, 'bob'), (3, 'bob');
+
+statement ok
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+
+# The canonical PostgreSQL idiom: a correlated EXISTS against a membership table, keyed on the
+# session identity.
+statement ok
+CREATE POLICY member_can_read ON docs USING (EXISTS (SELECT 1 FROM membership m WHERE m.doc = docs.id AND m.member = rls_current_user()));
+
+query I
+SELECT count(*) FROM docs;
+----
+0
+
+statement ok
+SET rls_user = 'alice';
+
+query I
+SELECT title FROM docs ORDER BY title;
+----
+a
+
+statement ok
+SET rls_user = 'bob';
+
+query I
+SELECT title FROM docs ORDER BY title;
+----
+b
+c
+
+# The filter holds under everything stacked above the scan.
+query I
+SELECT count(*) FROM docs;
+----
+2
+
+query I
+SELECT d.title FROM docs d JOIN membership m ON m.doc = d.id ORDER BY d.title;
+----
+b
+c
+
+query I
+SELECT title FROM docs WHERE title > 'b' ORDER BY title;
+----
+c
+
+query I
+WITH c AS (SELECT * FROM docs) SELECT count(*) FROM c;
+----
+2
+
+query I
+SELECT max(title) FROM docs;
+----
+c
+
+statement ok
+CREATE TABLE snapshot AS SELECT title FROM docs;
+
+query I
+SELECT count(*) FROM snapshot;
+----
+2
+
+# The IN form, and an uncorrelated scalar subquery.
+statement ok
+CALL drop_policy('member_can_read', 'docs');
+
+statement ok
+CREATE POLICY in_form ON docs USING (id IN (SELECT doc FROM membership WHERE member = rls_current_user()));
+
+query I
+SELECT title FROM docs ORDER BY title;
+----
+b
+c
+
+statement ok
+CALL drop_policy('in_form', 'docs');
+
+statement ok
+CREATE POLICY scalar_form ON docs USING (id = (SELECT min(doc) FROM membership));
+
+query I
+SELECT title FROM docs ORDER BY title;
+----
+a
+
+statement ok
+CALL drop_policy('scalar_form', 'docs');
+
+# A subquery policy combines with a plain one exactly as two plain ones do.
+statement ok
+CREATE POLICY sub ON docs USING (id IN (SELECT doc FROM membership WHERE member = 'alice'));
+
+statement ok
+CREATE POLICY plain ON docs USING (owner = 'bob');
+
+query I
+SELECT title FROM docs ORDER BY title;
+----
+a
+b
+
+statement ok
+CREATE POLICY narrow ON docs AS RESTRICTIVE USING (id < 2);
+
+query I
+SELECT title FROM docs ORDER BY title;
+----
+a
+
+statement ok
+CALL drop_policy('narrow', 'docs');
+
+statement ok
+CALL drop_policy('plain', 'docs');
+
+statement ok
+CALL drop_policy('sub', 'docs');
+
+# UPDATE and DELETE see the same rows. Updating a column no policy reads needs no write check, so
+# it goes through even though the USING expression could not be evaluated for a new row.
+statement ok
+CREATE POLICY alice_docs ON docs USING (id IN (SELECT doc FROM membership WHERE member = 'alice'));
+
+statement ok
+UPDATE docs SET title = 'updated';
+
+statement ok
+DELETE FROM docs WHERE id = 2;
+
+statement ok
+ALTER TABLE docs DISABLE ROW LEVEL SECURITY;
+
+query II
+SELECT id, title FROM docs ORDER BY id;
+----
+1	updated
+2	b
+3	c
+
+statement ok
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+
+# A row being written does not exist yet, so there is nothing for a subquery to be planned into.
+# Without an explicit WITH CHECK the write is refused, naming the policy.
+statement error
+INSERT INTO docs VALUES (4, 'd', 'alice');
+----
+has no WITH CHECK, and its USING expression contains a subquery
+
+# An explicit, subquery-free WITH CHECK is what allows writes again.
+statement ok
+CALL drop_policy('alice_docs', 'docs');
+
+statement ok
+CREATE POLICY alice_docs ON docs USING (id IN (SELECT doc FROM membership WHERE member = 'alice')) WITH CHECK (owner = 'alice');
+
+statement error
+INSERT INTO docs VALUES (4, 'd', 'bob');
+----
+new row violates row-level security policy for table "docs"
+
+statement ok
+INSERT INTO docs VALUES (4, 'd', 'alice');
+
+statement ok
+ALTER TABLE docs DISABLE ROW LEVEL SECURITY;
+
+query I
+SELECT count(*) FROM docs WHERE id = 4;
+----
+1
+
+# A policy may read its own table. That scan is left unfiltered - re-applying the policy to the
+# scan the policy itself introduced would not terminate.
+statement ok
+CREATE TABLE t (id INTEGER, dept INTEGER);
+
+statement ok
+INSERT INTO t VALUES (1, 10), (2, 20), (3, 10);
+
+statement ok
+ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+
+statement ok
+CREATE POLICY lowest_dept ON t USING (dept = (SELECT min(dept) FROM t));
+
+query I
+SELECT id FROM t ORDER BY id;
+----
+1
+3
+
+# A policy reading another protected table does see that table's own policies.
+statement ok
+CREATE TABLE items (id INTEGER, name VARCHAR);
+
+statement ok
+INSERT INTO items VALUES (1, 'one'), (2, 'two');
+
+statement ok
+CREATE TABLE acl (item INTEGER);
+
+statement ok
+INSERT INTO acl VALUES (1), (2);
+
+statement ok
+ALTER TABLE acl ENABLE ROW LEVEL SECURITY;
+
+statement ok
+CREATE POLICY first_only ON acl USING (item = 1);
+
+statement ok
+ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+
+statement ok
+CREATE POLICY via_acl ON items USING (EXISTS (SELECT 1 FROM acl a WHERE a.item = items.id));
+
+query I
+SELECT name FROM items ORDER BY name;
+----
+one
+
+# Lifting the inner policy widens what the outer one admits, which shows the inner one was applied.
+statement ok
+CALL drop_policy('first_only', 'acl');
+
+statement ok
+CALL create_policy('all_items', 'acl', 'true');
+
+query I
+SELECT name FROM items ORDER BY name;
+----
+one
+two

@@ -127,6 +127,15 @@ static unique_ptr<Expression> BuildCheckPredicate(ClientContext &context, const 
 		}
 		// PostgreSQL falls back to the USING expression when a policy declares no WITH CHECK, so
 		// that a policy cannot be used to write rows it would then hide.
+		if (policy.check_expr.empty() && policy.has_subquery) {
+			// A subquery decides visibility by being planned into the scan, which a new row that
+			// does not exist yet cannot go through. Refusing beats writing the row unchecked.
+			throw NotImplementedException(
+			    "RLS policy '%s' on table '%s' has no WITH CHECK, and its USING expression contains "
+			    "a subquery, which cannot be evaluated against a row that is being written. Give "
+			    "the policy an explicit WITH CHECK expression without a subquery to allow writes.",
+			    policy.name, table.name);
+		}
 		auto &expression = policy.check_expr.empty() ? policy.using_expr : policy.check_expr;
 		auto bound = BindRLSExpression(context, expression, table.name, column_names, column_types);
 		RewireOntoNewRow(bound.expression, bound.referenced_columns, layout, table, policy.name);
@@ -173,7 +182,7 @@ static bool UpdateNeedsCheck(ClientContext &context, const RLSTableState &state,
 		if (!policy.check_expr.empty()) {
 			return true;
 		}
-		auto bound = BindRLSExpression(context, policy.using_expr, table.name, column_names, column_types);
+		auto bound = BindRLSExpression(context, policy.using_expr, table.name, column_names, column_types, true);
 		for (auto referenced : bound.referenced_columns) {
 			if (assigned.count(referenced) > 0) {
 				return true;

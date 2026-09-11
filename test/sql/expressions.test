@@ -146,28 +146,26 @@ CALL create_policy('parameter', 'emp', 'dept = ?');
 ----
 prepared parameter
 
-# Subqueries are refused at declaration time. The binder flattens a subquery into a join, and it
-# has already finished by the time the optimizer injects the policy, so one left in place would
-# fail every scan of the table instead.
-statement error
-CALL create_policy('scalar_subquery', 'emp', 'dept = (SELECT 10)');
-----
-contains a subquery, which is not supported
+# A USING expression may contain a subquery, including a correlated one. Those are applied by
+# handing the whole predicate back to DuckDB's binder, which is covered in subqueries.test.
+statement ok
+CALL create_policy('scalar_subquery', 'emp', 'dept = (SELECT max(dept) FROM allowed)');
 
-statement error
-CALL create_policy('in_subquery', 'emp', 'dept IN (SELECT dept FROM allowed)');
+query I
+SELECT name FROM emp ORDER BY name;
 ----
-contains a subquery, which is not supported
+alice
+bob
 
-statement error
-CALL create_policy('exists_subquery', 'emp', 'EXISTS (SELECT 1 FROM allowed a WHERE a.dept = emp.dept)');
-----
-contains a subquery, which is not supported
+statement ok
+CALL drop_policy('scalar_subquery', 'emp');
 
+# WITH CHECK is evaluated against a row that does not exist yet, so a subquery there has nothing to
+# be planned into and is refused while the policy is declared.
 statement error
-CREATE POLICY via_syntax ON emp USING (dept IN (SELECT dept FROM allowed));
+CALL create_policy('checked', 'emp', 'true', with_check='dept IN (SELECT dept FROM allowed)');
 ----
-contains a subquery, which is not supported
+contains a subquery, which is not supported here
 
 # A rejected policy leaves nothing behind, so the table keeps denying everything rather than
 # falling open.
@@ -181,14 +179,8 @@ SELECT count(*) FROM emp;
 ----
 0
 
-# The same restriction applies to WITH CHECK.
-statement error
-CALL create_policy('checked', 'emp', 'true', with_check='dept IN (SELECT dept FROM allowed)');
-----
-contains a subquery, which is not supported
-
-# Joining to another table is expressed by putting the tenant key on the row instead, which a
-# policy can read directly.
+# Joining to another table can also be expressed by putting the tenant key on the row, which a
+# policy reads directly and without a subquery.
 statement ok
 CALL create_policy('own_dept', 'emp', 'dept = CAST(getvariable(''dept'') AS INTEGER)');
 

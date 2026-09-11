@@ -25,6 +25,9 @@ struct RLSPolicy {
 	//! Permissive policies are OR-ed together, restrictive policies are AND-ed on top.
 	bool permissive = true;
 	RLSCommand command = RLSCommand::ALL;
+	//! True when using_expr contains a subquery. Such a policy cannot be applied by injecting an
+	//! expression into the plan, and is instead applied by replacing the scan with a sub-plan.
+	bool has_subquery = false;
 
 	bool AppliesTo(RLSCommand current) const {
 		return command == RLSCommand::ALL || command == current;
@@ -115,6 +118,7 @@ RLSTableKey RLSTableKeyFor(const TableCatalogEntry &entry);
 
 struct BoundRLSExpression {
 	unique_ptr<Expression> expression;
+	bool has_subquery = false;
 	//! Physical table column index for each binding index used inside the expression: a
 	//! BoundColumnRefExpression with binding.column_index == k reads physical column
 	//! referenced_columns[k]. The binder numbers bindings in order of first reference rather than
@@ -124,7 +128,13 @@ struct BoundRLSExpression {
 
 //! Parses and binds a policy expression against the given table schema. Throws on any failure,
 //! which is what keeps a malformed policy from silently disabling row filtering.
+//!
+//! A bound subquery cannot be executed where the optimizer injects it - the binder flattens
+//! subqueries and has already finished by then - so `allow_subqueries` decides whether one is
+//! reported on the result for the caller to handle, or refused outright. The read path handles it
+//! by replacing the scan with a sub-plan; every other caller refuses.
 BoundRLSExpression BindRLSExpression(ClientContext &context, const string &expression, const string &table_alias,
-                                     const vector<string> &column_names, const vector<LogicalType> &column_types);
+                                     const vector<string> &column_names, const vector<LogicalType> &column_types,
+                                     bool allow_subqueries = false);
 
 } // namespace duckdb

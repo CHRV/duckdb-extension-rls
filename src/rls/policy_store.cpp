@@ -154,7 +154,8 @@ RLSTableKey ResolveRLSTableKey(ClientContext &context, const string &schema, con
 }
 
 BoundRLSExpression BindRLSExpression(ClientContext &context, const string &expression, const string &table_alias,
-                                     const vector<string> &column_names, const vector<LogicalType> &column_types) {
+                                     const vector<string> &column_names, const vector<LogicalType> &column_types,
+                                     bool allow_subqueries) {
 	auto parsed = Parser::ParseExpressionList(expression, context.GetParserOptions());
 	if (parsed.size() != 1) {
 		throw BinderException("RLS policy expression must be a single expression, got %llu in '%s'",
@@ -173,15 +174,11 @@ BoundRLSExpression BindRLSExpression(ClientContext &context, const string &expre
 	if (!bound) {
 		throw BinderException("Failed to bind RLS policy expression '%s'", expression);
 	}
-	if (bound->HasSubquery()) {
-		// Subqueries are flattened into joins by the binder, which has already finished by the
-		// time the optimizer injects this expression - nothing downstream would ever flatten it,
-		// and the query would fail on every scan of the table. Reject it here instead, while the
-		// policy is being declared.
+	auto has_subquery = bound->HasSubquery();
+	if (has_subquery && !allow_subqueries) {
 		throw NotImplementedException(
-		    "RLS policy expression '%s' contains a subquery, which is not supported. A policy is "
-		    "restricted to expressions over the columns of its own table, plus functions such as "
-		    "rls_current_user() and getvariable().",
+		    "RLS expression '%s' contains a subquery, which is not supported here. Subqueries are "
+		    "allowed in a policy's USING expression, where they decide row visibility.",
 		    expression);
 	}
 	if (bound->return_type.id() != LogicalTypeId::BOOLEAN) {
@@ -191,6 +188,7 @@ BoundRLSExpression BindRLSExpression(ClientContext &context, const string &expre
 
 	BoundRLSExpression result;
 	result.expression = std::move(bound);
+	result.has_subquery = has_subquery;
 	for (auto &column_id : bound_column_ids) {
 		result.referenced_columns.push_back(column_id.GetPrimaryIndex());
 	}

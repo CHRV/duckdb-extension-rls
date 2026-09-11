@@ -10,8 +10,10 @@
 #include "duckdb/planner/logical_operator.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/common/unordered_set.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "rls/policy_store.hpp"
+#include "rls/policy_subplan.hpp"
 #include "rls/policy_transaction.hpp"
 #include "rls/write_check.hpp"
 
@@ -145,8 +147,27 @@ static void WrapGetWithRLSFilter(OptimizerExtensionInput &input, unique_ptr<Logi
 	plan = std::move(projection);
 }
 
+//! A policy whose USING expression holds a subquery cannot be applied by injecting an expression,
+//! so the whole scan is handed back to the binder instead.
+static bool NeedsSubplan(const RLSTableState &state, RLSCommand command) {
+	for (auto &policy : state.policies) {
+		if (policy.AppliesTo(command) && policy.has_subquery) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! Carried down the plan so that a policy expanded into a sub-plan does not get its own scan
+//! filtered again, which would not terminate.
+struct RLSPlanState {
+	RLSCommand command;
+	//! Tables whose policy we are currently inside. Scans of these are left alone.
+	unordered_set<RLSTableKey, RLSTableKeyHash> expanding;
+};
+
 static void ApplyRLSToQueryPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan,
-                                RLSCommand command) {
+                                RLSPlanState &rls_state) {
 	if (!plan) {
 		return;
 	}
@@ -157,9 +178,23 @@ static void ApplyRLSToQueryPlan(OptimizerExtensionInput &input, unique_ptr<Logic
 		// and scans into attached databases are covered too.
 		auto table = get.GetTable();
 		if (table) {
+			auto key = RLSTableKeyFor(*table);
 			RLSTableState state;
-			if (RLSTransactionState::Get(input.context).TryGetEnabledState(input.context, RLSTableKeyFor(*table), state)) {
-				WrapGetWithRLSFilter(input, plan, get, state, command, table->name);
+			if (rls_state.expanding.count(key) == 0 &&
+			    RLSTransactionState::Get(input.context).TryGetEnabledState(input.context, key, state)) {
+				if (NeedsSubplan(state, rls_state.command)) {
+					ReplaceScanWithPolicySubplan(input, plan, get, state, rls_state.command, *table);
+					// The sub-plan scans this table itself; filtering that scan would recurse
+					// forever. Other protected tables the policy reads do get their own policies
+					// applied, so descend with this one held back.
+					rls_state.expanding.insert(key);
+					for (auto &child : plan->children) {
+						ApplyRLSToQueryPlan(input, child, rls_state);
+					}
+					rls_state.expanding.erase(key);
+					return;
+				}
+				WrapGetWithRLSFilter(input, plan, get, state, rls_state.command, table->name);
 				// plan now points at the projection just built; its child is the scan we already
 				// handled, so there is nothing left to descend into here.
 				return;
@@ -168,7 +203,7 @@ static void ApplyRLSToQueryPlan(OptimizerExtensionInput &input, unique_ptr<Logic
 	}
 
 	for (auto &child : plan->children) {
-		ApplyRLSToQueryPlan(input, child, command);
+		ApplyRLSToQueryPlan(input, child, rls_state);
 	}
 }
 
@@ -205,7 +240,9 @@ static void RLSOptimizerEntryPoint(OptimizerExtensionInput &input, unique_ptr<Lo
 	}
 	// No try/catch here on purpose: swallowing an error would turn a broken policy into an
 	// unfiltered table scan.
-	ApplyRLSToQueryPlan(input, plan, CommandForPlan(*plan));
+	RLSPlanState rls_state;
+	rls_state.command = CommandForPlan(*plan);
+	ApplyRLSToQueryPlan(input, plan, rls_state);
 	ApplyRLSWriteChecks(input, plan);
 }
 

@@ -155,7 +155,9 @@ static unique_ptr<FunctionData> CreatePolicyBind(ClientContext &context, TableFu
 	vector<string> column_names;
 	vector<LogicalType> column_types;
 	GetTableSchema(context, result->key, column_names, column_types);
-	(void)BindRLSExpression(context, result->policy.using_expr, result->key.table, column_names, column_types);
+	auto bound_using =
+	    BindRLSExpression(context, result->policy.using_expr, result->key.table, column_names, column_types, true);
+	result->policy.has_subquery = bound_using.has_subquery;
 	if (!result->policy.check_expr.empty()) {
 		(void)BindRLSExpression(context, result->policy.check_expr, result->key.table, column_names, column_types);
 	}
@@ -231,7 +233,9 @@ static unique_ptr<FunctionData> CreatePolicyStatementBind(ClientContext &context
 	vector<string> column_names;
 	vector<LogicalType> column_types;
 	GetTableSchema(context, result->key, column_names, column_types);
-	(void)BindRLSExpression(context, result->policy.using_expr, result->key.table, column_names, column_types);
+	auto bound_using =
+	    BindRLSExpression(context, result->policy.using_expr, result->key.table, column_names, column_types, true);
+	result->policy.has_subquery = bound_using.has_subquery;
 	if (!result->policy.check_expr.empty()) {
 		(void)BindRLSExpression(context, result->policy.check_expr, result->key.table, column_names, column_types);
 	}
