@@ -6,6 +6,7 @@
 #include "duckdb/main/config.hpp"
 #include "rls/policy_functions.hpp"
 #include "rls/rls_optimizer.hpp"
+#include "rls/statement_parser.hpp"
 
 namespace duckdb {
 
@@ -16,6 +17,7 @@ static void LoadInternal(DatabaseInstance &instance) {
 
 	auto &config = DBConfig::GetConfig(instance);
 	config.optimizer_extensions.push_back(RLSOptimizerExtension());
+	config.parser_extensions.push_back(RLSParserExtension());
 }
 
 void RlsExtension::Load(DuckDB &db) {

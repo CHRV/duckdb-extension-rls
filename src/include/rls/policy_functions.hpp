@@ -1,5 +1,6 @@
 #pragma once
 
+#include "duckdb/function/table_function.hpp"
 #include "duckdb/main/database.hpp"
 #include "duckdb/planner/expression.hpp"
 
@@ -12,6 +13,12 @@ extern const char *const RLS_USER_SETTING;
 //! Builds the guard expression wrapped around the source of a write: it returns true for every
 //! row, or throws when `predicate` is not true, which is how a WITH CHECK violation is reported.
 unique_ptr<Expression> MakeRLSCheckGuard(unique_ptr<Expression> predicate, const string &table_name);
+
+//! Table functions behind the statement syntax. They take their arguments positionally because an
+//! extension statement binds its function directly with a parameter list, and are therefore not
+//! registered in the catalog.
+TableFunction GetRLSCreatePolicyStatementFunction();
+TableFunction GetRLSSetEnabledStatementFunction();
 
 //! Registers the policy management functions (enable_rls, disable_rls, create_policy, drop_policy),
 //! the introspection functions (rls_tables, rls_policies) and rls_current_user().

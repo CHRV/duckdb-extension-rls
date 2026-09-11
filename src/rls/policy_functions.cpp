@@ -212,6 +212,74 @@ static void DropPolicyFunc(ClientContext &context, TableFunctionInput &data, Dat
 }
 
 //===--------------------------------------------------------------------===//
+// The statement forms, bound directly by the parser extension
+//===--------------------------------------------------------------------===//
+
+//! CREATE POLICY: (name, table, using, with_check, permissive, command)
+static unique_ptr<FunctionData> CreatePolicyStatementBind(ClientContext &context, TableFunctionBindInput &input,
+                                                          vector<LogicalType> &return_types, vector<string> &names) {
+	auto result = make_uniq<RLSCreatePolicyBindData>();
+	result->policy.name = input.inputs[0].ToString();
+	result->key = ResolveRLSTableKey(context, input.inputs[1].ToString());
+	result->policy.using_expr = input.inputs[2].ToString();
+	if (!input.inputs[3].IsNull()) {
+		result->policy.check_expr = input.inputs[3].ToString();
+	}
+	result->policy.permissive = BooleanValue::Get(input.inputs[4]);
+	result->policy.command = RLSCommandFromString(input.inputs[5].ToString());
+
+	vector<string> column_names;
+	vector<LogicalType> column_types;
+	GetTableSchema(context, result->key, column_names, column_types);
+	(void)BindRLSExpression(context, result->policy.using_expr, result->key.table, column_names, column_types);
+	if (!result->policy.check_expr.empty()) {
+		(void)BindRLSExpression(context, result->policy.check_expr, result->key.table, column_names, column_types);
+	}
+
+	AddSuccessColumn(return_types, names);
+	return std::move(result);
+}
+
+//! ALTER TABLE ... {ENABLE|DISABLE} ROW LEVEL SECURITY: (table, enabled)
+struct RLSSetEnabledBindData : public TableFunctionData {
+	RLSTableKey key;
+	bool enabled = false;
+};
+
+static unique_ptr<FunctionData> SetEnabledStatementBind(ClientContext &context, TableFunctionBindInput &input,
+                                                        vector<LogicalType> &return_types, vector<string> &names) {
+	auto result = make_uniq<RLSSetEnabledBindData>();
+	result->key = ResolveRLSTableKey(context, input.inputs[0].ToString());
+	result->enabled = BooleanValue::Get(input.inputs[1]);
+	AddSuccessColumn(return_types, names);
+	return std::move(result);
+}
+
+static void SetEnabledStatementFunc(ClientContext &context, TableFunctionInput &data, DataChunk &output) {
+	if (!BeginAction(data, output)) {
+		return;
+	}
+	auto &bind_data = data.bind_data->Cast<RLSSetEnabledBindData>();
+	RLSOperation op;
+	op.type = bind_data.enabled ? RLSOperationType::ENABLE_TABLE : RLSOperationType::DISABLE_TABLE;
+	op.key = bind_data.key;
+	RLSTransactionState::Get(context).Push(context, std::move(op));
+	FinishAction(output);
+}
+
+TableFunction GetRLSCreatePolicyStatementFunction() {
+	return TableFunction("rls_create_policy_statement",
+	                     {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
+	                      LogicalType::BOOLEAN, LogicalType::VARCHAR},
+	                     CreatePolicyFunc, CreatePolicyStatementBind, RLSActionInit);
+}
+
+TableFunction GetRLSSetEnabledStatementFunction() {
+	return TableFunction("rls_set_enabled_statement", {LogicalType::VARCHAR, LogicalType::BOOLEAN},
+	                     SetEnabledStatementFunc, SetEnabledStatementBind, RLSActionInit);
+}
+
+//===--------------------------------------------------------------------===//
 // Introspection: rls_tables() and rls_policies()
 //===--------------------------------------------------------------------===//
 

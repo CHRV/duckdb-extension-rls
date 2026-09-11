@@ -31,6 +31,25 @@ SELECT title FROM docs;   -- b1
 
 ### Managing policies
 
+The PostgreSQL statement syntax is supported for declaring policies and switching RLS on a table:
+
+```sql
+CREATE POLICY <name> ON <table>
+    [ AS { PERMISSIVE | RESTRICTIVE } ]
+    [ FOR { ALL | SELECT | INSERT | UPDATE | DELETE } ]
+    [ USING ( <expression> ) ]
+    [ WITH CHECK ( <expression> ) ]
+
+ALTER TABLE <table> { ENABLE | DISABLE } ROW LEVEL SECURITY
+```
+
+`AS PERMISSIVE` and `FOR ALL` are the defaults. When only `WITH CHECK` is given, its expression is
+used for visibility as well. `TO <role>` is rejected: there are no roles, only the single identity
+described below. There is no `DROP POLICY` statement - DuckDB's own grammar already accepts that
+spelling and rejects it later, so a parser extension never sees it; use `drop_policy()`.
+
+The same objects are reachable through functions, which cover removal and introspection:
+
 | Function | Purpose |
 | --- | --- |
 | `CALL enable_rls('tbl')` / `CALL enable_rls('schema', 'tbl')` | Switch RLS on for a table |
@@ -40,6 +59,13 @@ SELECT title FROM docs;   -- b1
 | `SELECT * FROM rls_tables()` | Which tables are registered, and whether RLS is on |
 | `SELECT * FROM rls_policies()` | Every policy, with its expression and options |
 | `SELECT rls_current_user()` | The current identity, i.e. the `rls_user` setting |
+
+Each statement of the syntax above has to be sent as its own query. DuckDB only hands a statement
+to a parser extension after its own grammar has failed on the whole query string, and the helper it
+uses to split a multi-statement string at that point mis-slices it, so
+`CREATE POLICY ...; SELECT ...` in a single call fails with a spurious syntax error. Every client
+driver sends one statement per call; it is `duckdb -c "a; b"` and hand-assembled multi-statement
+strings that are affected.
 
 Table references accept `tbl`, `schema.tbl` and `db.schema.tbl`; they are resolved through the
 catalog, so a table that does not exist is an error rather than a silent registration. Policies are
@@ -110,6 +136,7 @@ transaction: a transaction sees its own policy changes immediately, `COMMIT` pub
 | `isolation.test` | Per-database and per-schema scoping, tamper resistance |
 | `queries.test` | Projections, aggregates, joins, subqueries, views, CTEs, CTAS, index scans |
 | `dml.test` | UPDATE / DELETE row visibility |
+| `syntax.test` | CREATE POLICY / ALTER TABLE statement forms |
 | `write_check.test` | WITH CHECK on INSERT and UPDATE |
 
 The filter is keyed off the bound catalog entry rather than the scan function name, so index scans
@@ -125,8 +152,7 @@ and scans into attached databases are covered as well.
   to be evaluated - and the old values of unassigned columns are not carried in the update plan, so
   the statement is refused rather than checked incompletely. Include the column in the `SET` list.
 - **No roles.** There is a single identity (`rls_user`), no `TO role` clause and no role hierarchy.
-- **No `CREATE POLICY` syntax.** Policies are managed through functions; the PostgreSQL grammar
-  would need a parser extension.
+- **No `DROP POLICY` statement**, for the reason given above. `drop_policy()` does the same thing.
 - **Policies are not persisted.** They live in memory for the lifetime of the database instance and
   have to be re-declared when it is reopened.
 - **`rls_user` is not authenticated.** Any session can `SET rls_user` to any value. RLS here is

@@ -1,0 +1,201 @@
+# name: test/sql/syntax.test
+# description: CREATE POLICY and ALTER TABLE ... ROW LEVEL SECURITY statement syntax
+# group: [rls]
+
+require rls
+
+statement ok
+CREATE TABLE docs (id INTEGER, owner VARCHAR, dept INTEGER, "odd name" VARCHAR);
+
+statement ok
+INSERT INTO docs VALUES (1, 'alice', 10, 'a'), (2, 'bob', 10, 'b'), (3, 'alice', 20, 'c');
+
+statement ok
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+
+# Enabled with no policy still denies everything.
+query I
+SELECT count(*) FROM docs;
+----
+0
+
+statement ok
+CREATE POLICY own_rows ON docs FOR ALL USING (owner = rls_current_user());
+
+statement ok
+SET rls_user = 'alice';
+
+query I
+SELECT id FROM docs ORDER BY id;
+----
+1
+3
+
+# AS RESTRICTIVE narrows what the permissive group allowed.
+statement ok
+CREATE POLICY only_10 ON docs AS RESTRICTIVE USING (dept = 10);
+
+query I
+SELECT id FROM docs ORDER BY id;
+----
+1
+
+query IIII
+SELECT policy_name, permissive, command, using_expression FROM rls_policies() ORDER BY policy_name;
+----
+only_10	false	ALL	dept = 10
+own_rows	true	ALL	owner = rls_current_user()
+
+statement ok
+ALTER TABLE docs DISABLE ROW LEVEL SECURITY;
+
+query I
+SELECT count(*) FROM docs;
+----
+3
+
+statement ok
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+
+query I
+SELECT count(*) FROM docs;
+----
+1
+
+# AS PERMISSIVE is the default and may be stated explicitly.
+statement ok
+CREATE POLICY spelled_out ON docs AS PERMISSIVE FOR SELECT USING (dept = 20);
+
+query II
+SELECT policy_name, permissive FROM rls_policies() WHERE policy_name = 'spelled_out';
+----
+spelled_out	true
+
+# Quoted names, qualified table names, nested parentheses, and literals containing the characters
+# that delimit the statement all survive the scanner.
+statement ok
+CREATE SCHEMA s;
+
+statement ok
+CREATE TABLE s.docs (id INTEGER, dept INTEGER);
+
+statement ok
+CREATE POLICY qualified ON s.docs USING (dept = 10);
+
+statement ok
+CREATE POLICY "quoted name" ON docs USING (dept IN (SELECT 10) OR dept = coalesce(dept, 0));
+
+statement ok
+CREATE POLICY literals ON docs USING ("odd name" = 'a);b' AND dept = 1);
+
+query III
+SELECT schema_name, policy_name, using_expression FROM rls_policies() WHERE policy_name IN ('qualified', 'quoted name', 'literals') ORDER BY policy_name;
+----
+main	literals	"odd name" = 'a);b' AND dept = 1
+s	qualified	dept = 10
+main	quoted name	dept IN (SELECT 10) OR dept = coalesce(dept, 0)
+
+# FOR INSERT with only WITH CHECK: the check expression is used for visibility too, as in
+# PostgreSQL.
+statement ok
+CREATE TABLE w (id INTEGER, dept INTEGER);
+
+statement ok
+ALTER TABLE w ENABLE ROW LEVEL SECURITY;
+
+statement ok
+CREATE POLICY writes ON w FOR INSERT WITH CHECK (dept = 10);
+
+query III
+SELECT policy_name, using_expression, with_check_expression FROM rls_policies() WHERE table_name = 'w';
+----
+writes	dept = 10	dept = 10
+
+statement error
+INSERT INTO w VALUES (1, 20);
+----
+new row violates row-level security policy for table "w"
+
+statement ok
+INSERT INTO w VALUES (1, 10);
+
+# Statements created this way are the same objects the functions manage.
+statement ok
+CALL drop_policy('writes', 'w');
+
+query I
+SELECT count(*) FROM rls_policies() WHERE table_name = 'w';
+----
+0
+
+# Errors
+statement error
+CREATE POLICY p ON no_such_table USING (true);
+----
+does not exist
+
+statement error
+CREATE POLICY p ON docs;
+----
+CREATE POLICY requires USING or WITH CHECK
+
+statement error
+CREATE POLICY p ON docs USING (depatment = 1);
+----
+Referenced column "depatment" not found
+
+statement error
+CREATE POLICY p ON docs AS WEIRD USING (true);
+----
+Expected PERMISSIVE or RESTRICTIVE after AS
+
+statement error
+CREATE POLICY p ON docs TO alice USING (true);
+----
+TO <role> is not supported
+
+statement error
+CREATE POLICY p ON docs FOR TRUNCATE USING (true);
+----
+Invalid RLS policy command 'TRUNCATE'
+
+statement error
+CREATE POLICY p ON docs USING (true) garbage;
+----
+Unexpected trailing input in CREATE POLICY
+
+statement error
+CREATE POLICY ON docs USING (true);
+----
+requires ON
+
+statement error
+ALTER TABLE docs ENABLE ROW SECURITY;
+----
+Expected ROW LEVEL SECURITY
+
+# An ALTER TABLE the extension does not claim keeps DuckDB's own error.
+statement error
+ALTER TABLE docs SET SCHEMA s;
+----
+T_AlterObjectSchemaStmt
+
+# Statement changes follow the transaction, like the function forms.
+statement ok
+BEGIN;
+
+statement ok
+CREATE POLICY rolled_back ON docs USING (dept = 99);
+
+query I
+SELECT count(*) FROM rls_policies() WHERE policy_name = 'rolled_back';
+----
+1
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*) FROM rls_policies() WHERE policy_name = 'rolled_back';
+----
+0
