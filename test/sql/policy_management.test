@@ -1,0 +1,115 @@
+# name: test/sql/policy_management.test
+# description: Policy lifecycle, introspection and error handling
+# group: [rls]
+
+require quack
+
+statement ok
+CREATE TABLE t (id INTEGER, dept INTEGER);
+
+statement ok
+INSERT INTO t VALUES (1, 10), (2, 20);
+
+# Referencing a table that does not exist is an error rather than a silent registration.
+statement error
+CALL enable_rls('does_not_exist');
+----
+does not exist
+
+statement error
+CALL create_policy('p', 'does_not_exist', 'true');
+----
+does not exist
+
+statement error
+CALL drop_policy('p', 'does_not_exist');
+----
+does not exist
+
+# Policies may be created before RLS is switched on; they simply are not in force yet.
+statement ok
+CALL create_policy('dept_10', 't', 'dept = 10');
+
+query I
+SELECT count(*) FROM t;
+----
+2
+
+query IIIII
+SELECT schema_name, table_name, rls_enabled, policy_count, 1 FROM rls_tables();
+----
+main	t	false	1	1
+
+statement ok
+CALL enable_rls('t');
+
+query I
+SELECT count(*) FROM t;
+----
+1
+
+# Duplicate policy names are rejected, case-insensitively.
+statement error
+CALL create_policy('dept_10', 't', 'dept = 20');
+----
+already exists
+
+statement error
+CALL create_policy('DEPT_10', 't', 'dept = 20');
+----
+already exists
+
+# Dropping a policy that is not there is an error, not a no-op.
+statement error
+CALL drop_policy('nope', 't');
+----
+does not exist
+
+query IIIIII
+SELECT schema_name, table_name, policy_name, permissive, command, using_expression FROM rls_policies();
+----
+main	t	dept_10	true	ALL	dept = 10
+
+# Named parameters are recorded and reported back.
+statement ok
+CALL create_policy('checked', 't', 'id > 0', permissive=false, command='UPDATE', with_check='dept = 10');
+
+query IIII
+SELECT policy_name, permissive, command, with_check_expression FROM rls_policies() ORDER BY policy_name;
+----
+checked	false	UPDATE	dept = 10
+dept_10	true	ALL	NULL
+
+statement error
+CALL create_policy('bad_command', 't', 'true', command='TRUNCATE');
+----
+Invalid RLS policy command
+
+statement error
+CALL create_policy('bad_param', 't', 'true', nonsense='x');
+----
+nonsense
+
+# with_check is validated against the table just like the USING expression.
+statement error
+CALL create_policy('bad_check', 't', 'true', with_check='depatment = 1');
+----
+Referenced column "depatment" not found
+
+# Dropping removes it from the catalog and from enforcement.
+statement ok
+CALL drop_policy('checked', 't');
+
+statement ok
+CALL drop_policy('dept_10', 't');
+
+query I
+SELECT count(*) FROM rls_policies();
+----
+0
+
+# No policies left, RLS still enabled: back to denying everything.
+query I
+SELECT count(*) FROM t;
+----
+0

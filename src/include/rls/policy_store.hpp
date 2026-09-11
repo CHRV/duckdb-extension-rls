@@ -1,0 +1,130 @@
+#pragma once
+
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/common/mutex.hpp"
+#include "duckdb/common/unordered_map.hpp"
+#include "duckdb/main/client_context.hpp"
+#include "duckdb/planner/expression.hpp"
+#include "duckdb/storage/object_cache.hpp"
+
+namespace duckdb {
+
+//! The command a policy applies to, mirroring PostgreSQL's CREATE POLICY ... FOR <cmd>.
+enum class RLSCommand : uint8_t { ALL, SELECT, INSERT, UPDATE, DELETE };
+
+string RLSCommandToString(RLSCommand command);
+//! Throws a BinderException when the string is not a valid command name.
+RLSCommand RLSCommandFromString(const string &name);
+
+struct RLSPolicy {
+	string name;
+	//! The USING expression: rows for which this evaluates to true are visible.
+	string using_expr;
+	//! The WITH CHECK expression, empty when the policy has none.
+	string check_expr;
+	//! Permissive policies are OR-ed together, restrictive policies are AND-ed on top.
+	bool permissive = true;
+	RLSCommand command = RLSCommand::ALL;
+
+	bool AppliesTo(RLSCommand current) const {
+		return command == RLSCommand::ALL || command == current;
+	}
+};
+
+//! Fully qualified identity of a table. The catalog name is part of the key so that
+//! same-named tables in different attached databases never share policies.
+struct RLSTableKey {
+	string catalog;
+	string schema;
+	string table;
+
+	bool operator==(const RLSTableKey &other) const {
+		return catalog == other.catalog && schema == other.schema && table == other.table;
+	}
+	string ToString() const {
+		return catalog + "." + schema + "." + table;
+	}
+};
+
+struct RLSTableKeyHash {
+	size_t operator()(const RLSTableKey &key) const {
+		return std::hash<string>()(key.catalog) ^ (std::hash<string>()(key.schema) << 1) ^
+		       (std::hash<string>()(key.table) << 2);
+	}
+};
+
+struct RLSTableState {
+	bool enabled = false;
+	vector<RLSPolicy> policies;
+};
+
+enum class RLSOperationType : uint8_t { ENABLE_TABLE, DISABLE_TABLE, ADD_POLICY, DROP_POLICY };
+
+struct RLSOperation {
+	RLSOperationType type;
+	RLSTableKey key;
+	//! Set for ADD_POLICY.
+	RLSPolicy policy;
+	//! Set for DROP_POLICY.
+	string policy_name;
+};
+
+//! Applies one operation to a table state. Tolerant on purpose - validation belongs to
+//! RLSTransactionState::Push, and by commit time an operation has to land rather than throw
+//! halfway through a batch.
+void ApplyRLSOperation(RLSTableState &state, const RLSOperation &operation);
+
+//! Authoritative, in-memory policy catalog. Lives in the DatabaseInstance object cache, so it is
+//! scoped to a single database and cannot be reached or tampered with through SQL - the only way in
+//! is the registered management functions.
+class RLSPolicyStore : public ObjectCacheEntry {
+public:
+	static constexpr const char *CACHE_KEY = "rls_policy_store";
+
+	static string ObjectType() {
+		return CACHE_KEY;
+	}
+	string GetObjectType() override {
+		return ObjectType();
+	}
+
+	static RLSPolicyStore &Get(ClientContext &context);
+	static RLSPolicyStore &Get(DatabaseInstance &db);
+
+	//! Commits a batch of operations atomically. Called from RLSTransactionState on COMMIT.
+	void Apply(const vector<RLSOperation> &operations);
+
+	//! Committed state of a table, whether or not RLS is enabled on it. Returns false when the
+	//! table was never registered. Read through RLSTransactionState rather than directly, so that
+	//! a transaction sees its own uncommitted changes.
+	bool TryGetState(const RLSTableKey &key, RLSTableState &result);
+	//! Snapshot of every registered table.
+	vector<pair<RLSTableKey, RLSTableState>> List();
+
+private:
+	mutex store_lock;
+	unordered_map<RLSTableKey, RLSTableState, RLSTableKeyHash> tables;
+};
+
+//! Resolves a user-supplied table reference to a canonical key, throwing if the table does not
+//! exist. Accepts "table", "schema.table" and "db.schema.table".
+RLSTableKey ResolveRLSTableKey(ClientContext &context, const string &qualified_name);
+RLSTableKey ResolveRLSTableKey(ClientContext &context, const string &schema, const string &table);
+//! Key for an already-resolved catalog entry.
+RLSTableKey RLSTableKeyFor(const TableCatalogEntry &entry);
+
+struct BoundRLSExpression {
+	unique_ptr<Expression> expression;
+	//! Physical table column index for each binding index used inside the expression: a
+	//! BoundColumnRefExpression with binding.column_index == k reads physical column
+	//! referenced_columns[k]. The binder numbers bindings in order of first reference rather than
+	//! by physical position, so this mapping is the only reliable way back to the table columns.
+	vector<idx_t> referenced_columns;
+};
+
+//! Parses and binds a policy expression against the given table schema. Throws on any failure,
+//! which is what keeps a malformed policy from silently disabling row filtering.
+BoundRLSExpression BindRLSExpression(ClientContext &context, const string &expression, const string &table_alias,
+                                     const vector<string> &column_names, const vector<LogicalType> &column_types);
+
+} // namespace duckdb

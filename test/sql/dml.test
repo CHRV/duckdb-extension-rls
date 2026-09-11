@@ -1,0 +1,90 @@
+# name: test/sql/dml.test
+# description: UPDATE and DELETE only touch visible rows; INSERT is not yet checked
+# group: [rls]
+
+require quack
+
+statement ok
+CREATE TABLE t (id INTEGER, dept INTEGER, tag VARCHAR);
+
+statement ok
+INSERT INTO t VALUES (1, 10, 'x'), (2, 10, 'x'), (3, 20, 'x'), (4, 20, 'x');
+
+statement ok
+CALL enable_rls('t');
+
+statement ok
+CALL create_policy('dept_10', 't', 'dept = 10');
+
+# An unqualified UPDATE only reaches the rows the policy exposes.
+statement ok
+UPDATE t SET tag = 'touched';
+
+statement ok
+CALL disable_rls('t');
+
+query III
+SELECT id, dept, tag FROM t ORDER BY id;
+----
+1	10	touched
+2	10	touched
+3	20	x
+4	20	x
+
+statement ok
+CALL enable_rls('t');
+
+# A DELETE aimed at an invisible row deletes nothing.
+statement ok
+DELETE FROM t WHERE id = 3;
+
+statement ok
+CALL disable_rls('t');
+
+query I
+SELECT count(*) FROM t;
+----
+4
+
+statement ok
+CALL enable_rls('t');
+
+# An unqualified DELETE only removes visible rows.
+statement ok
+DELETE FROM t;
+
+query I
+SELECT count(*) FROM t;
+----
+0
+
+statement ok
+CALL disable_rls('t');
+
+query II
+SELECT id, dept FROM t ORDER BY id;
+----
+3	20
+4	20
+
+# KNOWN GAP: WITH CHECK is stored but not enforced, so an INSERT may still add a row that the
+# policy hides afterwards. This test pins the current behaviour so that implementing the check
+# turns it red on purpose.
+statement ok
+CALL enable_rls('t');
+
+statement ok
+INSERT INTO t VALUES (99, 30, 'y');
+
+query I
+SELECT count(*) FROM t;
+----
+0
+
+statement ok
+CALL disable_rls('t');
+
+query I
+SELECT count(*) FROM t WHERE id = 99;
+----
+1

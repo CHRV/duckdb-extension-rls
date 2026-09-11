@@ -1,0 +1,148 @@
+# name: test/sql/transactions.test
+# description: Policy changes follow the surrounding transaction
+# group: [rls]
+
+require quack
+
+statement ok
+CREATE TABLE t (id INTEGER, dept INTEGER);
+
+statement ok
+INSERT INTO t VALUES (1, 10), (2, 20);
+
+# A transaction sees its own policy changes immediately.
+statement ok
+BEGIN;
+
+statement ok
+CALL enable_rls('t');
+
+statement ok
+CALL create_policy('dept_10', 't', 'dept = 10');
+
+query I
+SELECT count(*) FROM rls_policies();
+----
+1
+
+query I
+SELECT count(*) FROM t;
+----
+1
+
+# Rolling back discards them entirely.
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*) FROM rls_policies();
+----
+0
+
+query I
+SELECT count(*) FROM t;
+----
+2
+
+# Committing makes them stick.
+statement ok
+BEGIN;
+
+statement ok
+CALL enable_rls('t');
+
+statement ok
+CALL create_policy('dept_10', 't', 'dept = 10');
+
+statement ok
+COMMIT;
+
+query I
+SELECT count(*) FROM t;
+----
+1
+
+# Rolling back a policy removal must not leave the table unprotected - this is the direction that
+# would otherwise fail open.
+statement ok
+BEGIN;
+
+statement ok
+CALL drop_policy('dept_10', 't');
+
+statement ok
+CALL disable_rls('t');
+
+query I
+SELECT count(*) FROM t;
+----
+2
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*) FROM t;
+----
+1
+
+query I
+SELECT count(*) FROM rls_policies();
+----
+1
+
+# Validation accounts for pending changes within the transaction.
+statement ok
+BEGIN;
+
+statement error
+CALL create_policy('dept_10', 't', 'true');
+----
+already exists
+
+statement ok
+ROLLBACK;
+
+statement ok
+BEGIN;
+
+statement ok
+CALL drop_policy('dept_10', 't');
+
+statement error
+CALL drop_policy('dept_10', 't');
+----
+does not exist
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*) FROM t;
+----
+1
+
+# An aborted statement inside a transaction rolls the whole thing back, policies included.
+statement ok
+BEGIN;
+
+statement ok
+CALL create_policy('extra', 't', 'dept = 20');
+
+statement error
+SELECT * FROM no_such_table;
+----
+does not exist
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*) FROM rls_policies();
+----
+1
+
+query I
+SELECT count(*) FROM t;
+----
+1

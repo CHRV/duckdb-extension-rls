@@ -1,47 +1,134 @@
 # Row-Level Security (RLS) Extension for DuckDB
 
-This extension implements Row-Level Security (RLS) in DuckDB by providing an optimizer that automatically injects filters into query plans based on defined policies.
-
-## Features
-- **Policy-based Filtering**: Define RLS policies on tables to restrict access based on user-defined conditions.
-- **Robust Subquery Support**: Correctly handles RLS filters within complex subqueries, joins, and views.
-- **Seamless Integration**: Automatically applies filters during the optimization phase.
+Row-Level Security for DuckDB, modelled on PostgreSQL. Policies are stored inside the extension
+and injected as filters into the query plan by an optimizer extension, so a table protected by RLS
+only ever hands back the rows the current session is allowed to see.
 
 ## Building
-To build the extension, run:
+
 ```sh
-make
+make          # or: GEN=ninja make
 ```
-This will build the `rls` extension and a DuckDB shell with the extension pre-loaded.
+
+This produces `./build/release/duckdb` with the extension pre-loaded, and the loadable binary at
+`./build/release/extension/quack/quack.duckdb_extension`.
 
 ## Usage
-The extension is named `rls`. It is automatically loaded when starting the duckdb shell from the build directory.
-
-### Example
-Defining an RLS policy (currently simulated in tests by injecting filters based on table catalog):
 
 ```sql
--- Policies are currently defined internally for testing
--- Example of what the optimizer does:
--- If a policy "department_id = 10" exists for table "employees"
-SELECT * FROM employees;
--- Is automatically transformed to:
-SELECT * FROM (SELECT * FROM employees WHERE department_id = 10);
+CREATE TABLE docs (id INTEGER, owner VARCHAR, title VARCHAR);
+INSERT INTO docs VALUES (1, 'alice', 'a1'), (2, 'bob', 'b1'), (3, 'alice', 'a2');
+
+CALL enable_rls('docs');
+CALL create_policy('own_rows', 'docs', 'owner = rls_current_user()');
+
+SET rls_user = 'alice';
+SELECT title FROM docs;   -- a1, a2
+
+SET rls_user = 'bob';
+SELECT title FROM docs;   -- b1
 ```
 
-### Current Status & Limitations
-- **Testing**: Comprehensive tests cover basic selects, subqueries, aggregates, joins, and views.
-- **Verified**: All tests in `test/sql/*.test` are PASSING.
-- **Known Limitations**: Currently, only `SELECT` statements are rigorously tested. Write operations (INSERT/UPDATE/DELETE) may require additional verification.
+### Managing policies
 
-## Running Tests
-To run the full suite of RLS tests:
+| Function | Purpose |
+| --- | --- |
+| `CALL enable_rls('tbl')` / `CALL enable_rls('schema', 'tbl')` | Switch RLS on for a table |
+| `CALL disable_rls('tbl')` | Switch RLS off, keeping the policies |
+| `CALL create_policy(name, tbl, using_expr [, permissive, command, with_check])` | Define a policy |
+| `CALL drop_policy(name, tbl)` | Remove a policy |
+| `SELECT * FROM rls_tables()` | Which tables are registered, and whether RLS is on |
+| `SELECT * FROM rls_policies()` | Every policy, with its expression and options |
+| `SELECT rls_current_user()` | The current identity, i.e. the `rls_user` setting |
+
+Table references accept `tbl`, `schema.tbl` and `db.schema.tbl`; they are resolved through the
+catalog, so a table that does not exist is an error rather than a silent registration. Policies are
+scoped to one table in one database - a same-named table in another attached database is unaffected.
+
+Named parameters of `create_policy`:
+
+- `permissive` (default `true`) - permissive policies are OR-ed together; restrictive ones
+  (`permissive=false`) are AND-ed on top, exactly as in PostgreSQL.
+- `command` (default `'ALL'`) - one of `ALL`, `SELECT`, `INSERT`, `UPDATE`, `DELETE`. A policy only
+  applies to the command it names.
+- `with_check` - the expression new rows must satisfy. **Stored but not yet enforced**, see below.
+
+### Identity
+
+The current identity comes from the `rls_user` session setting and is read by `rls_current_user()`:
+
+```sql
+SET rls_user = 'alice';
+```
+
+A bare `SET` is session-scoped, so connections do not see each other's identity. `SET GLOBAL
+rls_user = ...` would apply to every connection - use it only for a single-user process. The host
+application can also set it at connection time through the usual DuckDB config mechanism.
+
+With no identity configured, `rls_current_user()` is `NULL`, so a policy comparing against it
+matches nothing.
+
+## Semantics
+
+The predicate applied to a scan is
+
+```
+(permissive_1 OR permissive_2 OR ...) AND restrictive_1 AND restrictive_2 AND ...
+```
+
+restricted to the policies whose `command` matches the statement. It is **deny by default**:
+
+- RLS enabled with no applicable policy denies every row.
+- A policy expression that cannot be parsed or bound is rejected when it is created, and fails the
+  query if it stops binding later (say because a column was dropped). It never degrades into an
+  unfiltered scan.
+- No identity configured means no rows for an identity-based policy.
+
+Policies live in the `DatabaseInstance` object cache, not in SQL tables, so no query can read or
+rewrite them - the management functions are the only way in. Changes follow the surrounding
+transaction: a transaction sees its own policy changes immediately, `COMMIT` publishes them and
+`ROLLBACK` discards them.
+
+## What is covered
+
+`make test` runs the suite in `test/sql`:
+
+| File | Covers |
+| --- | --- |
+| `basic.test` | Loading, a simple policy, enable/disable round trip |
+| `deny_by_default.test` | Every fail-closed path |
+| `policy_management.test` | Lifecycle, introspection, error handling |
+| `policy_combination.test` | Permissive OR, restrictive AND, per-command policies |
+| `session_user.test` | `rls_user` driven policies, including prepared statements |
+| `transactions.test` | COMMIT / ROLLBACK of policy changes |
+| `isolation.test` | Per-database and per-schema scoping, tamper resistance |
+| `queries.test` | Projections, aggregates, joins, subqueries, views, CTEs, CTAS, index scans |
+| `dml.test` | UPDATE / DELETE row visibility |
+
+The filter is keyed off the bound catalog entry rather than the scan function name, so index scans
+and scans into attached databases are covered as well.
+
+## Known gaps
+
+- **`WITH CHECK` is not enforced.** `create_policy(..., with_check=...)` validates and stores the
+  expression, but `INSERT` and `UPDATE` do not yet check new rows against it, so an insert can add
+  a row the policy then hides. Pinned by the last section of `dml.test`.
+- **No roles.** There is a single identity (`rls_user`), no `TO role` clause and no role hierarchy.
+- **No `CREATE POLICY` syntax.** Policies are managed through functions; the PostgreSQL grammar
+  would need a parser extension.
+- **Policies are not persisted.** They live in memory for the lifetime of the database instance and
+  have to be re-declared when it is reopened.
+- **`rls_user` is not authenticated.** Any session can `SET rls_user` to any value. RLS here is
+  enforcement of a decision the embedding application has already made, not authentication.
+- **Dropping a table does not drop its policies.** A table recreated under the same name comes back
+  protected; release the name with `drop_policy`. This errs towards denying rows.
+- **A prepared statement does not pick up policy changes.** The identity is re-read on every
+  execution, but the set of policies is baked into the cached plan; DuckDB only re-plans when the
+  catalog version changes and an extension cannot bump it. Re-prepare after changing policies.
+- **No subqueries in policy expressions.** A policy is bound against its own table only.
+
+## Running the tests
+
 ```sh
 make test
 ```
-The following test suites are included:
-- `basic.test`: Basic RLS policy application.
-- `subqueries.test`: RLS in nested subqueries.
-- `joins.test`: RLS across table joins.
-- `views.test`: RLS applied through views.
-- `aggregations.test`: RLS with GROUP BY and aggregate functions.

@@ -1,0 +1,147 @@
+# name: test/sql/queries.test
+# description: The filter must survive projections, aggregates, joins, subqueries, views and CTEs
+# group: [rls]
+
+require quack
+
+statement ok
+CREATE TABLE users (id INTEGER, name VARCHAR, department_id INTEGER, salary INTEGER);
+
+statement ok
+INSERT INTO users VALUES (1, 'Alice', 10, 50000), (2, 'Bob', 10, 60000), (3, 'Charlie', 20, 70000), (4, 'Diana', 20, 80000);
+
+statement ok
+CREATE TABLE departments (id INTEGER, name VARCHAR, budget INTEGER);
+
+statement ok
+INSERT INTO departments VALUES (10, 'Engineering', 500000), (20, 'Sales', 300000), (30, 'Marketing', 200000);
+
+statement ok
+CALL enable_rls('users');
+
+statement ok
+CALL create_policy('dept_10_only', 'users', 'department_id = 10');
+
+# Projections, including ones that do not read the policy column.
+query II
+SELECT name, salary FROM users ORDER BY name;
+----
+Alice	50000
+Bob	60000
+
+query I
+SELECT name FROM users WHERE salary > 55000;
+----
+Bob
+
+# count(*) reads no columns at all.
+query I
+SELECT count(*) FROM users;
+----
+2
+
+# Aggregates only see permitted rows.
+query I
+SELECT avg(salary) FROM users;
+----
+55000
+
+query I
+SELECT max(salary) FROM users;
+----
+60000
+
+query II
+SELECT department_id, count(*) FROM users GROUP BY department_id ORDER BY department_id;
+----
+10	2
+
+# Joins: departments has no RLS, users does.
+query IIII
+SELECT u.name, u.salary, d.name, d.budget FROM users u JOIN departments d ON u.department_id = d.id ORDER BY u.name;
+----
+Alice	50000	Engineering	500000
+Bob	60000	Engineering	500000
+
+query IIII
+SELECT u.name, u.salary, d.name, d.budget FROM users u LEFT JOIN departments d ON u.department_id = d.id ORDER BY u.name;
+----
+Alice	50000	Engineering	500000
+Bob	60000	Engineering	500000
+
+# Self join: both sides are filtered.
+query I
+SELECT count(*) FROM users a JOIN users b ON a.department_id = b.department_id;
+----
+4
+
+# Subqueries are filtered too, so the average below is over dept 10 only.
+query II
+SELECT name, salary FROM users WHERE salary > (SELECT avg(salary) FROM users) ORDER BY name;
+----
+Bob	60000
+
+query II
+SELECT name, salary FROM users u1 WHERE EXISTS (SELECT 1 FROM users u2 WHERE u2.department_id = u1.department_id AND u2.salary > 55000) ORDER BY name;
+----
+Alice	50000
+Bob	60000
+
+query II
+SELECT u1.name, u1.salary FROM users u1 WHERE u1.salary = (SELECT max(u2.salary) FROM users u2 WHERE u2.department_id = u1.department_id) ORDER BY u1.name;
+----
+Bob	60000
+
+# Views resolve to the same filtered scan.
+statement ok
+CREATE VIEW user_summary AS SELECT name, department_id, salary, CASE WHEN salary > 55000 THEN 'high' ELSE 'low' END AS salary_tier FROM users;
+
+query IIII
+SELECT * FROM user_summary ORDER BY name;
+----
+Alice	10	50000	low
+Bob	10	60000	high
+
+query IIII
+SELECT * FROM user_summary WHERE salary_tier = 'high' ORDER BY name;
+----
+Bob	10	60000	high
+
+# CTEs, set operations and CTAS.
+query I
+WITH c AS (SELECT * FROM users) SELECT count(*) FROM c;
+----
+2
+
+query I
+SELECT count(*) FROM (SELECT id FROM users UNION ALL SELECT id FROM users) u;
+----
+4
+
+statement ok
+CREATE TABLE snapshot AS SELECT * FROM users;
+
+query I
+SELECT count(*) FROM snapshot;
+----
+2
+
+# An index on the policy column must not open an unfiltered path.
+statement ok
+CREATE INDEX users_id_idx ON users(id);
+
+query I
+SELECT count(*) FROM users WHERE id = 3;
+----
+0
+
+query I
+SELECT name FROM users WHERE id = 1;
+----
+Alice
+
+# ORDER BY / LIMIT above the filter.
+query I
+SELECT name FROM users ORDER BY salary DESC LIMIT 1;
+----
+Bob

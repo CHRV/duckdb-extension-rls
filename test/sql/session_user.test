@@ -1,0 +1,117 @@
+# name: test/sql/session_user.test
+# description: Policies driven by the rls_user session variable
+# group: [rls]
+
+require quack
+
+statement ok
+CREATE TABLE docs (id INTEGER, owner VARCHAR, title VARCHAR);
+
+statement ok
+INSERT INTO docs VALUES (1, 'alice', 'a1'), (2, 'bob', 'b1'), (3, 'alice', 'a2'), (4, 'carol', 'c1');
+
+statement ok
+CALL enable_rls('docs');
+
+statement ok
+CALL create_policy('own_rows', 'docs', 'owner = rls_current_user()');
+
+# No identity configured yet: rls_current_user() is NULL, so the comparison never matches.
+query I
+SELECT rls_current_user();
+----
+NULL
+
+query I
+SELECT count(*) FROM docs;
+----
+0
+
+statement ok
+SET rls_user = 'alice';
+
+query I
+SELECT rls_current_user();
+----
+alice
+
+query I
+SELECT title FROM docs ORDER BY title;
+----
+a1
+a2
+
+statement ok
+SET rls_user = 'bob';
+
+query I
+SELECT title FROM docs ORDER BY title;
+----
+b1
+
+# An identity with no matching rows sees nothing rather than everything.
+statement ok
+SET rls_user = 'nobody';
+
+query I
+SELECT count(*) FROM docs;
+----
+0
+
+# An empty identity is treated as absent, not as a value that could match.
+statement ok
+SET rls_user = '';
+
+query I
+SELECT rls_current_user();
+----
+NULL
+
+query I
+SELECT count(*) FROM docs;
+----
+0
+
+# A prepared statement must not keep serving the identity that was active when it was prepared.
+statement ok
+SET rls_user = 'alice';
+
+statement ok
+PREPARE visible AS SELECT count(*) FROM docs;
+
+query I
+EXECUTE visible;
+----
+2
+
+statement ok
+SET rls_user = 'bob';
+
+query I
+EXECUTE visible;
+----
+1
+
+statement ok
+SET rls_user = 'nobody';
+
+query I
+EXECUTE visible;
+----
+0
+
+# The identity also drives DML row visibility.
+statement ok
+SET rls_user = 'alice';
+
+statement ok
+DELETE FROM docs;
+
+statement ok
+CALL disable_rls('docs');
+
+query II
+SELECT owner, title FROM docs ORDER BY title;
+----
+bob	b1
+carol	c1

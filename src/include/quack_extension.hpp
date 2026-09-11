@@ -1,7 +1,6 @@
 #pragma once
 
 #include "duckdb.hpp"
-#include "optimizer/rls_optimizer.hpp"
 
 namespace duckdb {
 

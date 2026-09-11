@@ -1,0 +1,71 @@
+# name: test/sql/deny_by_default.test
+# description: Every failure mode has to deny rows rather than expose them
+# group: [rls]
+
+require quack
+
+statement ok
+CREATE TABLE t (id INTEGER, dept INTEGER);
+
+statement ok
+INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);
+
+# RLS enabled with no policy at all denies every row, like PostgreSQL.
+statement ok
+CALL enable_rls('t');
+
+query I
+SELECT count(*) FROM t;
+----
+0
+
+query I
+SELECT count(*) FROM (SELECT id FROM t) sub;
+----
+0
+
+# A policy that cannot be bound is rejected when it is created, so it can never silently
+# leave the table unfiltered.
+statement error
+CALL create_policy('typo', 't', 'depatment = 10');
+----
+Referenced column "depatment" not found
+
+statement error
+CALL create_policy('not_a_predicate', 't', 'id +');
+----
+Parser Error
+
+statement error
+CALL create_policy('two_expressions', 't', 'id = 1, dept = 2');
+----
+must be a single expression
+
+# None of the rejected policies were stored.
+query I
+SELECT count(*) FROM rls_policies();
+----
+0
+
+query I
+SELECT count(*) FROM t;
+----
+0
+
+# A restrictive policy on its own grants nothing: the permissive group is empty.
+statement ok
+CALL create_policy('restrict_only', 't', 'dept = 10', permissive=false);
+
+query I
+SELECT count(*) FROM t;
+----
+0
+
+# Adding a permissive policy is what opens access, and the restrictive one still narrows it.
+statement ok
+CALL create_policy('allow_all', 't', 'true');
+
+query II
+SELECT id, dept FROM t ORDER BY id;
+----
+1	10

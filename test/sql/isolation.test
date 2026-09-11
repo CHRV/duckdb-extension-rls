@@ -1,0 +1,140 @@
+# name: test/sql/isolation.test
+# description: Policies are scoped to one table in one database and are unreachable from SQL
+# group: [rls]
+
+require quack
+
+statement ok
+ATTACH ':memory:' AS db2;
+
+statement ok
+CREATE TABLE t (id INTEGER, dept INTEGER);
+
+statement ok
+INSERT INTO t VALUES (1, 10), (2, 20);
+
+statement ok
+CREATE TABLE db2.t (id INTEGER, dept INTEGER);
+
+statement ok
+INSERT INTO db2.t VALUES (3, 10), (4, 20), (5, 30);
+
+statement ok
+CALL enable_rls('t');
+
+statement ok
+CALL create_policy('dept_10', 't', 'dept = 10');
+
+query I
+SELECT count(*) FROM main.t;
+----
+1
+
+# The same table name in another attached database is a different table and keeps no policy.
+query I
+SELECT count(*) FROM db2.t;
+----
+3
+
+# It can carry its own, independent policy.
+statement ok
+CALL enable_rls('db2.main.t');
+
+statement ok
+CALL create_policy('dept_30', 'db2.main.t', 'dept = 30');
+
+query I
+SELECT count(*) FROM db2.t;
+----
+1
+
+query I
+SELECT count(*) FROM main.t;
+----
+1
+
+query III
+SELECT database_name, table_name, policy_name FROM rls_policies() ORDER BY database_name;
+----
+db2	t	dept_30
+memory	t	dept_10
+
+# Policies do not live in SQL tables, so there is nothing a query can rewrite.
+query I
+SELECT count(*) FROM duckdb_tables() WHERE schema_name = 'rls';
+----
+0
+
+statement error
+SELECT * FROM rls.policies;
+----
+rls
+
+statement error
+DELETE FROM rls.policies;
+----
+rls
+
+# Same-named tables in two schemas of one database stay independent too.
+statement ok
+CREATE SCHEMA s2;
+
+statement ok
+CREATE TABLE s2.t (id INTEGER, dept INTEGER);
+
+statement ok
+INSERT INTO s2.t VALUES (6, 10), (7, 20);
+
+query I
+SELECT count(*) FROM s2.t;
+----
+2
+
+statement ok
+CALL enable_rls('s2', 't');
+
+query I
+SELECT count(*) FROM s2.t;
+----
+0
+
+query I
+SELECT count(*) FROM main.t;
+----
+1
+
+# Policies are keyed by name, so dropping a table does not drop its policies: a table recreated
+# under the same name comes back protected. That errs on the side of denying rows, and the way to
+# release a name is to drop the policy explicitly.
+statement ok
+CALL create_policy('dept_10_again', 's2.t', 'dept = 10');
+
+query I
+SELECT count(*) FROM s2.t;
+----
+1
+
+statement ok
+DROP TABLE s2.t;
+
+statement ok
+CREATE TABLE s2.t (id INTEGER, dept INTEGER);
+
+statement ok
+INSERT INTO s2.t VALUES (8, 10), (9, 20), (10, 30);
+
+query II
+SELECT id, dept FROM s2.t ORDER BY id;
+----
+8	10
+
+statement ok
+CALL drop_policy('dept_10_again', 's2.t');
+
+statement ok
+CALL disable_rls('s2.t');
+
+query I
+SELECT count(*) FROM s2.t;
+----
+3

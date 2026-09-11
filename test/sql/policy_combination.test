@@ -1,0 +1,114 @@
+# name: test/sql/policy_combination.test
+# description: Permissive policies OR together, restrictive policies AND on top, per command
+# group: [rls]
+
+require quack
+
+statement ok
+CREATE TABLE users (id INTEGER, name VARCHAR, dept INTEGER);
+
+statement ok
+INSERT INTO users VALUES (1, 'Alice', 10), (2, 'Bob', 20), (3, 'Carl', 30), (4, 'Dina', 40);
+
+statement ok
+CALL enable_rls('users');
+
+statement ok
+CALL create_policy('dept_10', 'users', 'dept = 10');
+
+query I
+SELECT name FROM users ORDER BY name;
+----
+Alice
+
+# A second permissive policy widens access (OR).
+statement ok
+CALL create_policy('dept_20', 'users', 'dept = 20');
+
+query I
+SELECT name FROM users ORDER BY name;
+----
+Alice
+Bob
+
+# A restrictive policy narrows whatever the permissive group allowed (AND).
+statement ok
+CALL create_policy('low_ids', 'users', 'id < 2', permissive=false);
+
+query I
+SELECT name FROM users ORDER BY name;
+----
+Alice
+
+# A second restrictive policy narrows further.
+statement ok
+CALL create_policy('impossible', 'users', 'id > 100', permissive=false);
+
+query I
+SELECT count(*) FROM users;
+----
+0
+
+statement ok
+CALL drop_policy('impossible', 'users');
+
+statement ok
+CALL drop_policy('low_ids', 'users');
+
+# String literals in policy expressions work; they used to break policy creation entirely.
+statement ok
+CALL create_policy('by_name', 'users', 'name = ''Carl''');
+
+query I
+SELECT name FROM users ORDER BY name;
+----
+Alice
+Bob
+Carl
+
+# A policy restricted to a command does not apply to the others.
+statement ok
+CREATE TABLE t (id INTEGER, dept INTEGER);
+
+statement ok
+INSERT INTO t VALUES (1, 10), (2, 20);
+
+statement ok
+CALL enable_rls('t');
+
+statement ok
+CALL create_policy('select_only', 't', 'true', command='SELECT');
+
+query I
+SELECT count(*) FROM t;
+----
+2
+
+# No DELETE policy applies, so DELETE sees no rows and removes nothing.
+statement ok
+DELETE FROM t;
+
+statement ok
+CALL disable_rls('t');
+
+query I
+SELECT count(*) FROM t;
+----
+2
+
+statement ok
+CALL enable_rls('t');
+
+statement ok
+CALL create_policy('delete_dept_10', 't', 'dept = 10', command='DELETE');
+
+statement ok
+DELETE FROM t;
+
+statement ok
+CALL disable_rls('t');
+
+query II
+SELECT id, dept FROM t ORDER BY id;
+----
+2	20

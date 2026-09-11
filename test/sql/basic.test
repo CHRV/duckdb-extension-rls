@@ -1,31 +1,75 @@
 # name: test/sql/basic.test
-# description: Basic quack function and RLS setup test
-# group: [quack]
+# description: Extension loads and applies a simple SELECT policy
+# group: [rls]
 
 require quack
 
+query I
+SELECT quack('hello world');
+----
+🦆 Quack! hello world 🦆
 
-# Setup test data
+query I
+SELECT quack(NULL);
+----
+NULL
+
 statement ok
 CREATE TABLE users (id INTEGER, name VARCHAR, department_id INTEGER, salary INTEGER);
 
 statement ok
-INSERT INTO users VALUES
-  (1, 'Alice', 10, 50000),
-  (2, 'Bob', 10, 60000),
-  (3, 'Charlie', 20, 70000),
-  (4, 'Diana', 20, 80000);
+INSERT INTO users VALUES (1, 'Alice', 10, 50000), (2, 'Bob', 10, 60000), (3, 'Charlie', 20, 70000), (4, 'Diana', 20, 80000);
 
-# Test basic RLS functionality
-statement ok
-SELECT enable_rls('main', 'users');
+# Without RLS every row is visible.
+query I
+SELECT count(*) FROM users;
+----
+4
 
-statement ok
-SELECT create_policy('dept_10_only', 'users', 'department_id = 10');
+query I
+CALL enable_rls('users');
+----
+true
 
-# Test basic filtering
+query I
+CALL create_policy('dept_10_only', 'users', 'department_id = 10');
+----
+true
+
 query IIII
 SELECT * FROM users ORDER BY id;
 ----
 1	Alice	10	50000
 2	Bob	10	60000
+
+# Enabling RLS is idempotent, and the two-argument form resolves the same table.
+statement ok
+CALL enable_rls('main', 'users');
+
+query I
+SELECT count(*) FROM users;
+----
+2
+
+# Disabling restores full visibility without discarding the policy.
+statement ok
+CALL disable_rls('users');
+
+query I
+SELECT count(*) FROM users;
+----
+4
+
+query I
+SELECT count(*) FROM rls_policies() WHERE table_name = 'users';
+----
+1
+
+# Re-enabling brings the existing policy back into force.
+statement ok
+CALL enable_rls('users');
+
+query I
+SELECT count(*) FROM users;
+----
+2
