@@ -173,6 +173,17 @@ BoundRLSExpression BindRLSExpression(ClientContext &context, const string &expre
 	if (!bound) {
 		throw BinderException("Failed to bind RLS policy expression '%s'", expression);
 	}
+	if (bound->HasSubquery()) {
+		// Subqueries are flattened into joins by the binder, which has already finished by the
+		// time the optimizer injects this expression - nothing downstream would ever flatten it,
+		// and the query would fail on every scan of the table. Reject it here instead, while the
+		// policy is being declared.
+		throw NotImplementedException(
+		    "RLS policy expression '%s' contains a subquery, which is not supported. A policy is "
+		    "restricted to expressions over the columns of its own table, plus functions such as "
+		    "rls_current_user() and getvariable().",
+		    expression);
+	}
 	if (bound->return_type.id() != LogicalTypeId::BOOLEAN) {
 		// Throws a clear error when the expression cannot be a predicate at all (e.g. a bare string).
 		bound = BoundCastExpression::AddCastToType(context, std::move(bound), LogicalType::BOOLEAN);

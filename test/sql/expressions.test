@@ -1,0 +1,199 @@
+# name: test/sql/expressions.test
+# description: What a policy expression may contain
+# group: [rls]
+
+require rls
+
+statement ok
+CREATE TABLE emp (id INTEGER, name VARCHAR, dept INTEGER, salary INTEGER, tags VARCHAR[]);
+
+statement ok
+INSERT INTO emp VALUES (1, 'alice', 10, 50000, ['a', 'b']), (2, 'bob', 10, 60000, ['c']), (3, 'carl', 20, 70000, ['a']);
+
+statement ok
+CREATE TABLE allowed (dept INTEGER);
+
+statement ok
+INSERT INTO allowed VALUES (10);
+
+# Any scalar expression over the table's own columns is fair game, and it really is evaluated
+# rather than merely accepted.
+statement ok
+CALL enable_rls('emp');
+
+statement ok
+CALL create_policy('arithmetic', 'emp', 'salary / 1000 > 55');
+
+query I
+SELECT name FROM emp ORDER BY name;
+----
+bob
+carl
+
+statement ok
+CALL drop_policy('arithmetic', 'emp');
+
+statement ok
+CALL create_policy('boolean_logic', 'emp', '(dept = 10 AND salary > 55000) OR name = ''carl''');
+
+query I
+SELECT name FROM emp ORDER BY name;
+----
+bob
+carl
+
+statement ok
+CALL drop_policy('boolean_logic', 'emp');
+
+statement ok
+CALL create_policy('case_cast', 'emp', 'CASE WHEN CAST(dept AS VARCHAR) = ''10'' THEN true ELSE false END');
+
+query I
+SELECT name FROM emp ORDER BY name;
+----
+alice
+bob
+
+statement ok
+CALL drop_policy('case_cast', 'emp');
+
+statement ok
+CALL create_policy('strings', 'emp', 'name LIKE ''a%'' OR regexp_matches(name, ''^b'')');
+
+query I
+SELECT name FROM emp ORDER BY name;
+----
+alice
+bob
+
+statement ok
+CALL drop_policy('strings', 'emp');
+
+statement ok
+CALL create_policy('lists', 'emp', 'list_contains(tags, ''a'') AND len(list_filter(tags, x -> x = ''a'')) > 0');
+
+query I
+SELECT name FROM emp ORDER BY name;
+----
+alice
+carl
+
+statement ok
+CALL drop_policy('lists', 'emp');
+
+statement ok
+CALL create_policy('between_in_null', 'emp', 'coalesce(dept, 0) BETWEEN 5 AND 15 AND salary IN (50000, 60000)');
+
+query I
+SELECT name FROM emp ORDER BY name;
+----
+alice
+bob
+
+statement ok
+CALL drop_policy('between_in_null', 'emp');
+
+# Session state reaches the expression through rls_current_user() and getvariable().
+statement ok
+CALL create_policy('session', 'emp', 'name = rls_current_user() OR dept = CAST(getvariable(''dept'') AS INTEGER)');
+
+query I
+SELECT count(*) FROM emp;
+----
+0
+
+statement ok
+SET rls_user = 'carl';
+
+statement ok
+SET VARIABLE dept = '10';
+
+query I
+SELECT name FROM emp ORDER BY name;
+----
+alice
+bob
+carl
+
+statement ok
+CALL drop_policy('session', 'emp');
+
+# A policy is scoped to the columns of its own table. Anything that would reach outside it, or that
+# cannot be evaluated row by row, is refused while the policy is declared - never accepted and then
+# quietly dropped from the filter.
+statement error
+CALL create_policy('other_table', 'emp', 'dept = allowed.dept');
+----
+Referenced table "allowed" not found
+
+statement error
+CALL create_policy('unknown_column', 'emp', 'nope = 1');
+----
+Referenced column "nope" not found
+
+statement error
+CALL create_policy('aggregate', 'emp', 'salary > avg(salary)');
+----
+Aggregate functions are not supported here
+
+statement error
+CALL create_policy('window', 'emp', 'row_number() OVER () = 1');
+----
+Unimplemented expression class
+
+statement error
+CALL create_policy('parameter', 'emp', 'dept = ?');
+----
+prepared parameter
+
+# Subqueries are refused at declaration time. The binder flattens a subquery into a join, and it
+# has already finished by the time the optimizer injects the policy, so one left in place would
+# fail every scan of the table instead.
+statement error
+CALL create_policy('scalar_subquery', 'emp', 'dept = (SELECT 10)');
+----
+contains a subquery, which is not supported
+
+statement error
+CALL create_policy('in_subquery', 'emp', 'dept IN (SELECT dept FROM allowed)');
+----
+contains a subquery, which is not supported
+
+statement error
+CALL create_policy('exists_subquery', 'emp', 'EXISTS (SELECT 1 FROM allowed a WHERE a.dept = emp.dept)');
+----
+contains a subquery, which is not supported
+
+statement error
+CREATE POLICY via_syntax ON emp USING (dept IN (SELECT dept FROM allowed));
+----
+contains a subquery, which is not supported
+
+# A rejected policy leaves nothing behind, so the table keeps denying everything rather than
+# falling open.
+query I
+SELECT count(*) FROM rls_policies();
+----
+0
+
+query I
+SELECT count(*) FROM emp;
+----
+0
+
+# The same restriction applies to WITH CHECK.
+statement error
+CALL create_policy('checked', 'emp', 'true', with_check='dept IN (SELECT dept FROM allowed)');
+----
+contains a subquery, which is not supported
+
+# Joining to another table is expressed by putting the tenant key on the row instead, which a
+# policy can read directly.
+statement ok
+CALL create_policy('own_dept', 'emp', 'dept = CAST(getvariable(''dept'') AS INTEGER)');
+
+query I
+SELECT name FROM emp ORDER BY name;
+----
+alice
+bob

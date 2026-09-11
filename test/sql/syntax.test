@@ -83,7 +83,7 @@ statement ok
 CREATE POLICY qualified ON s.docs USING (dept = 10);
 
 statement ok
-CREATE POLICY "quoted name" ON docs USING (dept IN (SELECT 10) OR dept = coalesce(dept, 0));
+CREATE POLICY "quoted name" ON docs USING (dept IN (10, 20) OR dept = coalesce(dept, 0));
 
 statement ok
 CREATE POLICY literals ON docs USING ("odd name" = 'a);b' AND dept = 1);
@@ -93,7 +93,7 @@ SELECT schema_name, policy_name, using_expression FROM rls_policies() WHERE poli
 ----
 main	literals	"odd name" = 'a);b' AND dept = 1
 s	qualified	dept = 10
-main	quoted name	dept IN (SELECT 10) OR dept = coalesce(dept, 0)
+main	quoted name	dept IN (10, 20) OR dept = coalesce(dept, 0)
 
 # FOR INSERT with only WITH CHECK: the check expression is used for visibility too, as in
 # PostgreSQL.
