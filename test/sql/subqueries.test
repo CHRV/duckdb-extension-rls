@@ -138,16 +138,50 @@ CALL drop_policy('plain', 'docs');
 statement ok
 CALL drop_policy('sub', 'docs');
 
-# UPDATE and DELETE see the same rows. Updating a column no policy reads needs no write check, so
-# it goes through even though the USING expression could not be evaluated for a new row.
+# UPDATE and DELETE see the same rows a SELECT would, and report only those as changed. Updating a
+# column no policy reads needs no write check, so it goes through even though the USING expression
+# could not be evaluated for a new row.
 statement ok
 CREATE POLICY alice_docs ON docs USING (id IN (SELECT doc FROM membership WHERE member = 'alice'));
 
-statement ok
+query I
 UPDATE docs SET title = 'updated';
+----
+1
+
+# A WHERE naming an invisible row changes nothing rather than erroring.
+query I
+UPDATE docs SET title = 'hacked' WHERE id = 2;
+----
+0
+
+query I
+DELETE FROM docs WHERE id = 2;
+----
+0
+
+query I
+DELETE FROM docs WHERE id = 1;
+----
+1
+
+# Restoring that row needs RLS off: the policy's USING has a subquery and no WITH CHECK, so it
+# admits no write at all (asserted below).
+statement ok
+ALTER TABLE docs DISABLE ROW LEVEL SECURITY;
 
 statement ok
-DELETE FROM docs WHERE id = 2;
+INSERT INTO docs VALUES (1, 'updated', 'alice');
+
+statement ok
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+
+# Assigning a column the policy's subquery reads does need a write check, and that check cannot be
+# built, so the statement is refused instead of silently skipping the check.
+statement error
+UPDATE docs SET id = 99 WHERE id = 1;
+----
+has no WITH CHECK, and its USING expression contains a subquery
 
 statement ok
 ALTER TABLE docs DISABLE ROW LEVEL SECURITY;
