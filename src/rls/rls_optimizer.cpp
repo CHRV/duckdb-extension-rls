@@ -9,9 +9,11 @@
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
+#include "duckdb/planner/operator/logical_delete.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/common/unordered_set.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
+#include "duckdb/planner/operator/logical_update.hpp"
 #include "rls/policy_store.hpp"
 #include "rls/policy_subplan.hpp"
 #include "rls/policy_transaction.hpp"
@@ -159,16 +161,67 @@ static bool NeedsSubplan(const RLSTableState &state, RLSCommand command) {
 }
 
 //! Carried down the plan so that a policy expanded into a sub-plan does not get its own scan
-//! filtered again, which would not terminate.
+//! filtered again, which would not terminate, and so that each scan is filtered for the command
+//! that actually reaches it.
 struct RLSPlanState {
-	RLSCommand command;
+	//! Set while descending into an UPDATE or DELETE: the table being written and the command
+	//! governing it. Every other table in the plan is only read from.
+	bool has_write_target = false;
+	RLSTableKey write_target;
+	RLSCommand write_command = RLSCommand::SELECT;
 	//! Tables whose policy we are currently inside. Scans of these are left alone.
 	unordered_set<RLSTableKey, RLSTableKeyHash> expanding;
 };
 
+//! The write operator identifies the rows it touches by their row id, so the scan feeding it is
+//! the one projecting that column. A second reference to the same table - in a subquery of the
+//! WHERE clause, say - carries no row id and is a read like any other.
+static bool ScanFeedsWrite(const LogicalGet &get) {
+	for (auto &column_id : get.GetColumnIds()) {
+		if (column_id.IsRowIdColumn()) {
+			return true;
+		}
+	}
+	return false;
+}
+
+//! PostgreSQL picks the policies for a scan by what the statement does to that table: the target of
+//! an UPDATE or DELETE is governed by the policies for that command, and every table the statement
+//! only reads is governed by its SELECT policies.
+static RLSCommand CommandForScan(const RLSPlanState &rls_state, const RLSTableKey &key, const LogicalGet &get) {
+	if (rls_state.has_write_target && key == rls_state.write_target && ScanFeedsWrite(get)) {
+		return rls_state.write_command;
+	}
+	return RLSCommand::SELECT;
+}
+
 static void ApplyRLSToQueryPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan,
                                 RLSPlanState &rls_state) {
 	if (!plan) {
+		return;
+	}
+
+	// The command a plan performs is not readable off its root: a RETURNING clause leaves a
+	// projection on top of the write, and an UPDATE or DELETE reads other tables besides the one it
+	// writes. So the write operator itself is what marks its target.
+	if (plan->type == LogicalOperatorType::LOGICAL_UPDATE || plan->type == LogicalOperatorType::LOGICAL_DELETE) {
+		auto is_update = plan->type == LogicalOperatorType::LOGICAL_UPDATE;
+		auto &table = is_update ? plan->Cast<LogicalUpdate>().table : plan->Cast<LogicalDelete>().table;
+
+		auto saved_has_target = rls_state.has_write_target;
+		auto saved_target = rls_state.write_target;
+		auto saved_command = rls_state.write_command;
+
+		rls_state.has_write_target = true;
+		rls_state.write_target = RLSTableKeyFor(table);
+		rls_state.write_command = is_update ? RLSCommand::UPDATE : RLSCommand::DELETE;
+		for (auto &child : plan->children) {
+			ApplyRLSToQueryPlan(input, child, rls_state);
+		}
+
+		rls_state.has_write_target = saved_has_target;
+		rls_state.write_target = saved_target;
+		rls_state.write_command = saved_command;
 		return;
 	}
 
@@ -182,8 +235,9 @@ static void ApplyRLSToQueryPlan(OptimizerExtensionInput &input, unique_ptr<Logic
 			RLSTableState state;
 			if (rls_state.expanding.count(key) == 0 &&
 			    RLSTransactionState::Get(input.context).TryGetEnabledState(input.context, key, state)) {
-				if (NeedsSubplan(state, rls_state.command)) {
-					ReplaceScanWithPolicySubplan(input, plan, get, state, rls_state.command, *table);
+				auto command = CommandForScan(rls_state, key, get);
+				if (NeedsSubplan(state, command)) {
+					ReplaceScanWithPolicySubplan(input, plan, get, state, command, *table);
 					// The sub-plan scans this table itself; filtering that scan would recurse
 					// forever. Other protected tables the policy reads do get their own policies
 					// applied, so descend with this one held back.
@@ -194,7 +248,7 @@ static void ApplyRLSToQueryPlan(OptimizerExtensionInput &input, unique_ptr<Logic
 					rls_state.expanding.erase(key);
 					return;
 				}
-				WrapGetWithRLSFilter(input, plan, get, state, rls_state.command, table->name);
+				WrapGetWithRLSFilter(input, plan, get, state, command, table->name);
 				// plan now points at the projection just built; its child is the scan we already
 				// handled, so there is nothing left to descend into here.
 				return;
@@ -204,18 +258,6 @@ static void ApplyRLSToQueryPlan(OptimizerExtensionInput &input, unique_ptr<Logic
 
 	for (auto &child : plan->children) {
 		ApplyRLSToQueryPlan(input, child, rls_state);
-	}
-}
-
-//! Row visibility for UPDATE and DELETE is governed by the policies for those commands.
-static RLSCommand CommandForPlan(const LogicalOperator &plan) {
-	switch (plan.type) {
-	case LogicalOperatorType::LOGICAL_UPDATE:
-		return RLSCommand::UPDATE;
-	case LogicalOperatorType::LOGICAL_DELETE:
-		return RLSCommand::DELETE;
-	default:
-		return RLSCommand::SELECT;
 	}
 }
 
@@ -241,7 +283,6 @@ static void RLSOptimizerEntryPoint(OptimizerExtensionInput &input, unique_ptr<Lo
 	// No try/catch here on purpose: swallowing an error would turn a broken policy into an
 	// unfiltered table scan.
 	RLSPlanState rls_state;
-	rls_state.command = CommandForPlan(*plan);
 	ApplyRLSToQueryPlan(input, plan, rls_state);
 	ApplyRLSWriteChecks(input, plan);
 }

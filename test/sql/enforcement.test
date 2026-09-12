@@ -1,0 +1,111 @@
+# name: test/sql/enforcement.test
+# description: Enforcement cannot be sidestepped by the shape of a statement or by session settings
+# group: [rls]
+
+require rls
+
+statement ok
+CREATE TABLE docs (id INTEGER, owner VARCHAR, title VARCHAR);
+
+statement ok
+INSERT INTO docs VALUES (1, 'alice', 'a'), (2, 'bob', 'b');
+
+statement ok
+ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+
+statement ok
+CREATE POLICY readable ON docs FOR SELECT USING (true);
+
+statement ok
+CREATE POLICY own_updates ON docs FOR UPDATE USING (owner = rls_current_user());
+
+statement ok
+SET rls_user = 'alice';
+
+# RETURNING wraps the write in a projection. The policies have to be chosen for the write operator
+# underneath it, not for whatever the plan happens to be rooted at.
+query II
+UPDATE docs SET title = 'x' WHERE owner = 'bob' RETURNING id, title;
+----
+
+query I
+SELECT title FROM docs WHERE id = 2;
+----
+b
+
+# No DELETE policy exists at all here, so deny-by-default has to hold through RETURNING too.
+query I
+DELETE FROM docs WHERE owner = 'bob' RETURNING id;
+----
+
+query I
+SELECT count(*) FROM docs WHERE id = 2;
+----
+1
+
+# What the policies do allow still works, and RETURNING reports it.
+query II
+UPDATE docs SET title = 'mine' WHERE owner = 'alice' RETURNING id, title;
+----
+1	mine
+
+statement ok
+CREATE POLICY own_deletes ON docs FOR DELETE USING (owner = rls_current_user());
+
+query I
+DELETE FROM docs WHERE owner = 'bob' RETURNING id;
+----
+
+query I
+DELETE FROM docs WHERE owner = 'alice' RETURNING id;
+----
+1
+
+# A table an UPDATE only reads is not the table being written, so it is filtered by its SELECT
+# policies, exactly as PostgreSQL does it.
+statement ok
+CREATE TABLE targets (id INTEGER, owner VARCHAR, title VARCHAR);
+
+statement ok
+INSERT INTO targets VALUES (1, 'alice', 'a'), (2, 'bob', 'b');
+
+statement ok
+CREATE TABLE allowed (id INTEGER);
+
+statement ok
+INSERT INTO allowed VALUES (1), (2);
+
+statement ok
+ALTER TABLE allowed ENABLE ROW LEVEL SECURITY;
+
+statement ok
+CREATE POLICY readable ON allowed FOR SELECT USING (id = 1);
+
+statement ok
+ALTER TABLE targets ENABLE ROW LEVEL SECURITY;
+
+statement ok
+CREATE POLICY own ON targets USING (owner = rls_current_user());
+
+query I
+UPDATE targets SET title = 'y' WHERE id IN (SELECT id FROM allowed);
+----
+1
+
+query II
+SELECT id, title FROM targets ORDER BY id;
+----
+1	y
+
+# The same holds for the target table read a second time inside a subquery: that reference is a
+# read, so SELECT policies govern it.
+statement ok
+CREATE POLICY visible ON targets FOR SELECT USING (true);
+
+query I
+UPDATE targets SET title = 'z' WHERE id IN (SELECT id FROM targets WHERE owner = 'bob');
+----
+0
+
+statement ok
+CALL drop_policy('visible', 'targets');
