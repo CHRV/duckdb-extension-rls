@@ -154,7 +154,8 @@ static unique_ptr<FunctionData> CreatePolicyBind(ClientContext &context, TableFu
 	auto bound_using = BindRLSExpression(context, result->policy.using_expr, result->key.table, columns, true);
 	result->policy.has_subquery = bound_using.has_subquery;
 	if (!result->policy.check_expr.empty()) {
-		(void)BindRLSExpression(context, result->policy.check_expr, result->key.table, columns);
+		auto bound_check = BindRLSExpression(context, result->policy.check_expr, result->key.table, columns, true);
+		result->policy.check_has_subquery = bound_check.has_subquery;
 	}
 
 	AddSuccessColumn(return_types, names);
@@ -229,7 +230,8 @@ static unique_ptr<FunctionData> CreatePolicyStatementBind(ClientContext &context
 	auto bound_using = BindRLSExpression(context, result->policy.using_expr, result->key.table, columns, true);
 	result->policy.has_subquery = bound_using.has_subquery;
 	if (!result->policy.check_expr.empty()) {
-		(void)BindRLSExpression(context, result->policy.check_expr, result->key.table, columns);
+		auto bound_check = BindRLSExpression(context, result->policy.check_expr, result->key.table, columns, true);
+		result->policy.check_has_subquery = bound_check.has_subquery;
 	}
 
 	AddSuccessColumn(return_types, names);

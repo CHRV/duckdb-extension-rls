@@ -160,12 +160,31 @@ bob
 statement ok
 CALL drop_policy('scalar_subquery', 'emp');
 
-# WITH CHECK is evaluated against a row that does not exist yet, so a subquery there has nothing to
-# be planned into and is refused while the policy is declared.
-statement error
+# WITH CHECK may contain a subquery too. The row being written takes the table's place in the
+# predicate the binder plans, so the subquery reads what it always read.
+statement ok
 CALL create_policy('checked', 'emp', 'true', with_check='dept IN (SELECT dept FROM allowed)');
+
+statement ok
+INSERT INTO emp VALUES (4, 'dora', 10, 40000, ['d']);
+
+statement error
+INSERT INTO emp VALUES (5, 'erin', 20, 40000, ['e']);
 ----
-contains a subquery, which is not supported here
+new row violates row-level security policy
+
+query I
+SELECT name FROM emp WHERE dept = 10 ORDER BY name;
+----
+alice
+bob
+dora
+
+statement ok
+DELETE FROM emp WHERE id = 4;
+
+statement ok
+CALL drop_policy('checked', 'emp');
 
 # A rejected policy leaves nothing behind, so the table keeps denying everything rather than
 # falling open.

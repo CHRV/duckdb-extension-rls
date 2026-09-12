@@ -29,6 +29,8 @@ struct RLSPolicy {
 	//! True when using_expr contains a subquery. Such a policy cannot be applied by injecting an
 	//! expression into the plan, and is instead applied by replacing the scan with a sub-plan.
 	bool has_subquery = false;
+	//! The same for check_expr, which is applied by replacing the write's source with a sub-plan.
+	bool check_has_subquery = false;
 
 	bool AppliesTo(RLSCommand current) const {
 		return command == RLSCommand::ALL || command == current;

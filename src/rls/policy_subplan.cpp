@@ -63,7 +63,7 @@ static string RenderSelectList(LogicalGet &get) {
 	return select_list.empty() ? "NULL" : select_list;
 }
 
-static string RenderQualifiedName(TableCatalogEntry &table) {
+string RLSQualifiedTableName(TableCatalogEntry &table) {
 	return KeywordHelper::WriteOptionallyQuoted(table.ParentCatalog().GetName()) + "." +
 	       KeywordHelper::WriteOptionallyQuoted(table.ParentSchema().name) + "." +
 	       KeywordHelper::WriteOptionallyQuoted(table.name);
@@ -73,7 +73,7 @@ void ReplaceScanWithPolicySubplan(OptimizerExtensionInput &input, unique_ptr<Log
                                   const RLSTableState &state, RLSCommand command, TableCatalogEntry &table) {
 	auto original_table_index = get.table_index;
 	auto output_size = get.GetColumnIds().size();
-	auto sql = "SELECT " + RenderSelectList(get) + " FROM " + RenderQualifiedName(table) + " WHERE " +
+	auto sql = "SELECT " + RenderSelectList(get) + " FROM " + RLSQualifiedTableName(table) + " WHERE " +
 	           RenderPredicate(state, command);
 
 	Parser parser(input.context.GetParserOptions());

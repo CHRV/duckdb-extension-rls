@@ -165,23 +165,23 @@ DELETE FROM docs WHERE id = 1;
 ----
 1
 
-# Restoring that row needs RLS off: the policy's USING has a subquery and no WITH CHECK, so it
-# admits no write at all (asserted below).
-statement ok
-ALTER TABLE docs DISABLE ROW LEVEL SECURITY;
-
+# The row can be put back: with no WITH CHECK of its own, the policy's USING expression is what a
+# new row has to satisfy, subquery and all, and doc 1 is a membership row of alice's.
 statement ok
 INSERT INTO docs VALUES (1, 'updated', 'alice');
 
-statement ok
-ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
-
-# Assigning a column the policy's subquery reads does need a write check, and that check cannot be
-# built, so the statement is refused instead of silently skipping the check.
+# Assigning a column the subquery reads means the check has to be evaluated, and it is: no
+# membership row carries doc 99.
 statement error
 UPDATE docs SET id = 99 WHERE id = 1;
 ----
-has no WITH CHECK, and its USING expression contains a subquery
+new row violates row-level security policy
+
+# The same assignment with a doc alice is a member of passes the check.
+query I
+UPDATE docs SET id = 1 WHERE id = 1;
+----
+1
 
 statement ok
 ALTER TABLE docs DISABLE ROW LEVEL SECURITY;
@@ -196,14 +196,13 @@ SELECT id, title FROM docs ORDER BY id;
 statement ok
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 
-# A row being written does not exist yet, so there is nothing for a subquery to be planned into.
-# Without an explicit WITH CHECK the write is refused, naming the policy.
+# A row the subquery does not admit is refused: doc 4 is in nobody's membership.
 statement error
 INSERT INTO docs VALUES (4, 'd', 'alice');
 ----
-has no WITH CHECK, and its USING expression contains a subquery
+new row violates row-level security policy
 
-# An explicit, subquery-free WITH CHECK is what allows writes again.
+# An explicit WITH CHECK replaces the USING expression for writes, as in PostgreSQL.
 statement ok
 CALL drop_policy('alice_docs', 'docs');
 
@@ -288,3 +287,90 @@ SELECT name FROM items ORDER BY name;
 ----
 one
 two
+
+# A subquery in WITH CHECK is applied the same way one in USING is: the predicate goes back to the
+# binder, and the row being written takes the table's place in the plan it produces.
+statement ok
+CREATE TABLE notes (id INTEGER, owner VARCHAR);
+
+statement ok
+CREATE TABLE grants (note INTEGER, member VARCHAR);
+
+statement ok
+INSERT INTO grants VALUES (1, 'alice'), (2, 'alice');
+
+statement ok
+ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
+
+statement ok
+CREATE POLICY granted ON notes USING (true) WITH CHECK (EXISTS (SELECT 1 FROM grants g WHERE g.note = notes.id AND g.member = rls_current_user()));
+
+statement ok
+SET rls_user = 'alice';
+
+# Every row of one statement is checked, and one bad row refuses the statement.
+statement error
+INSERT INTO notes VALUES (1, 'alice'), (3, 'alice');
+----
+new row violates row-level security policy
+
+query I
+SELECT count(*) FROM notes;
+----
+0
+
+statement ok
+INSERT INTO notes VALUES (1, 'alice'), (2, 'alice');
+
+query I
+SELECT count(*) FROM notes;
+----
+2
+
+# An UPDATE is checked against the row as it will be.
+statement error
+UPDATE notes SET id = 3 WHERE id = 1;
+----
+new row violates row-level security policy
+
+query I
+UPDATE notes SET id = 2 WHERE id = 1;
+----
+1
+
+# A column the check does not read can be updated freely.
+query I
+UPDATE notes SET owner = 'bob';
+----
+2
+
+# The check's subquery reads another protected table through that table's own policies, exactly as
+# a USING subquery does: narrowing what grants admits narrows what the check admits.
+statement ok
+ALTER TABLE grants ENABLE ROW LEVEL SECURITY;
+
+statement ok
+CREATE POLICY first_grant ON grants USING (note = 1);
+
+statement error
+INSERT INTO notes VALUES (2, 'alice');
+----
+new row violates row-level security policy
+
+statement ok
+INSERT INTO notes VALUES (1, 'alice');
+
+query I
+SELECT count(*) FROM notes;
+----
+3
+
+# A restrictive policy still ANDs on top, and it is refused for the same reason it would be on a
+# read: nothing permissive grants the write.
+statement ok
+CREATE POLICY narrow ON notes AS RESTRICTIVE USING (owner = 'nobody');
+
+statement error
+INSERT INTO notes VALUES (1, 'alice');
+----
+new row violates row-level security policy

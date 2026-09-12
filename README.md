@@ -207,11 +207,17 @@ Two consequences worth knowing:
 - A policy reading **its own** table does not: that scan is left unfiltered, because re-applying the
   policy to the scan the policy introduced would not terminate.
 
-`WITH CHECK` cannot contain a subquery, and this is refused when the policy is declared. A row being
-written does not exist yet, so there is no scan for a subquery to be planned into. A policy whose
-`USING` holds a subquery and that declares no `WITH CHECK` therefore refuses writes, naming itself;
-give it an explicit subquery-free `WITH CHECK` to allow them. Reads are unaffected, and an `UPDATE`
-touching no column the policy reads still goes through.
+`WITH CHECK` may hold a subquery too, and so may the `USING` expression a policy without one falls
+back to. Writes take the same route by a different door: the predicate goes back to the binder as
+`SELECT (<the check>) FROM <table>`, and the scan of the table in the resulting plan is replaced by
+the row being written - a projection whose columns are that row's new values. The check therefore
+reads the new row wherever it would have read the table, while the subquery keeps the shape the
+binder gave it. The write's own input rides through the same projection so the joins the subquery
+introduced cannot lose it.
+
+So the usual membership pattern governs writes as well: a row may be inserted only if the
+membership table admits it, and an `UPDATE` moving a row out of what it admits is refused. As on a
+read, a subquery reading another protected table sees that table's own policies.
 
 Aggregates, window functions, prepared parameters, and references to another table outside a
 subquery are refused when the policy is declared - as they are in PostgreSQL.
@@ -230,7 +236,6 @@ subquery are refused when the policy is declared - as they are in PostgreSQL.
   changes are invisible to the catalog version DuckDB watches to decide on a rebind, and a
   statement prepared before a policy existed holds a plan with no filter in it. Asking for the
   rebind is what closes that, at the cost of the plan caching `PREPARE` would otherwise buy.
-- **No subqueries in `WITH CHECK`**, for the reason given above.
 
 ## Running the tests
 

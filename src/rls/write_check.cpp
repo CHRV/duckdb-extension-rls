@@ -12,6 +12,7 @@
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_insert.hpp"
 #include "duckdb/planner/operator/logical_update.hpp"
+#include "rls/check_subplan.hpp"
 #include "rls/policy_functions.hpp"
 #include "rls/policy_store.hpp"
 #include "rls/policy_transaction.hpp"
@@ -227,16 +228,8 @@ static unique_ptr<Expression> BuildCheckPredicate(ClientContext &context, const 
 			continue;
 		}
 		// PostgreSQL falls back to the USING expression when a policy declares no WITH CHECK, so
-		// that a policy cannot be used to write rows it would then hide.
-		if (policy.check_expr.empty() && policy.has_subquery) {
-			// A subquery decides visibility by being planned into the scan, which a new row that
-			// does not exist yet cannot go through. Refusing beats writing the row unchecked.
-			throw NotImplementedException(
-			    "RLS policy '%s' on table '%s' has no WITH CHECK, and its USING expression contains "
-			    "a subquery, which cannot be evaluated against a row that is being written. Give "
-			    "the policy an explicit WITH CHECK expression without a subquery to allow writes.",
-			    policy.name, table.name);
-		}
+		// that a policy cannot be used to write rows it would then hide. A subquery in either one
+		// never reaches here - CheckNeedsSubplan routes the whole predicate to the binder instead.
 		auto &expression = policy.check_expr.empty() ? policy.using_expr : policy.check_expr;
 		auto bound = BindRLSExpression(context, expression, table.name, table.GetColumns());
 		RewireOntoNewRow(bound.expression, bound.referenced_columns, layout, table, policy.name);
@@ -382,8 +375,16 @@ void ApplyRLSWriteChecks(OptimizerExtensionInput &input, unique_ptr<LogicalOpera
 				auto layout = is_insert ? LayoutForInsert(plan->Cast<LogicalInsert>(), child)
 				                        : LayoutForUpdate(plan->Cast<LogicalUpdate>());
 				auto command = is_insert ? RLSCommand::INSERT : RLSCommand::UPDATE;
-				auto predicate = BuildCheckPredicate(input.context, state, command, table, layout);
-				GuardWriteSource(input.context, *plan, table, std::move(predicate));
+				if (CheckNeedsSubplan(state, command)) {
+					// A subquery has to be planned by the binder, so the whole predicate goes back
+					// to it and the row being written takes the table's place in the result. The
+					// two paths are not combined on purpose: one predicate built one way keeps the
+					// permissive OR / restrictive AND semantics in a single place.
+					GuardWriteSourceWithCheckSubplan(input, *plan, table, state, command, layout.values);
+				} else {
+					auto predicate = BuildCheckPredicate(input.context, state, command, table, layout);
+					GuardWriteSource(input.context, *plan, table, std::move(predicate));
+				}
 			}
 		}
 	}
