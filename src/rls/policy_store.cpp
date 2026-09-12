@@ -165,8 +165,9 @@ RLSTableKey ResolveRLSTableKey(ClientContext &context, const string &schema, con
 }
 
 BoundRLSExpression BindRLSExpression(ClientContext &context, const string &expression, const string &table_alias,
-                                     const vector<string> &column_names, const vector<LogicalType> &column_types,
-                                     bool allow_subqueries) {
+                                     const ColumnList &columns, bool allow_subqueries) {
+	auto column_names = columns.GetColumnNames();
+	auto column_types = columns.GetColumnTypes();
 	auto parsed = Parser::ParseExpressionList(expression, context.GetParserOptions());
 	if (parsed.size() != 1) {
 		throw BinderException("RLS policy expression must be a single expression, got %llu in '%s'",
@@ -201,7 +202,18 @@ BoundRLSExpression BindRLSExpression(ClientContext &context, const string &expre
 	result.expression = std::move(bound);
 	result.has_subquery = has_subquery;
 	for (auto &column_id : bound_column_ids) {
-		result.referenced_columns.push_back(column_id.GetPrimaryIndex());
+		auto logical_index = column_id.GetPrimaryIndex();
+		// A generated column is computed above the scan and stored nowhere, so neither half of the
+		// enforcement can reach it: the read filter sits on a scan that cannot produce it, and a row
+		// being written carries no value for it. Refusing the policy here is what keeps the table
+		// queryable - the read path would otherwise ask the scan for a column it does not have.
+		if (logical_index < column_names.size() && columns.GetColumn(LogicalIndex(logical_index)).Generated()) {
+			throw NotImplementedException(
+			    "RLS expression '%s' references '%s', which is a generated column. A policy can only read "
+			    "columns the table stores.",
+			    expression, column_names[logical_index]);
+		}
+		result.referenced_columns.push_back(logical_index);
 	}
 	return result;
 }

@@ -113,3 +113,52 @@ query I
 SELECT count(*) FROM t;
 ----
 0
+
+# A policy over a generated column cannot be applied: the scan it would filter cannot produce the
+# column. Refusing it at declaration keeps the table queryable.
+statement ok
+CREATE TABLE gen (id INTEGER, owner VARCHAR, up VARCHAR GENERATED ALWAYS AS (upper(owner)));
+
+statement ok
+INSERT INTO gen (id, owner) VALUES (1, 'alice'), (2, 'bob');
+
+statement error
+CALL create_policy('on_generated', 'gen', 'up = ''ALICE''');
+----
+generated column
+
+statement error
+CREATE POLICY on_generated ON gen USING (up = 'ALICE');
+----
+generated column
+
+# The table is untouched by the refusal, and a policy on a stored column works.
+statement ok
+CALL enable_rls('gen');
+
+statement ok
+CALL create_policy('alice_only', 'gen', 'owner = ''alice''');
+
+query III
+SELECT id, owner, up FROM gen;
+----
+1	alice	ALICE
+
+# A stored column that sits after a generated one is still readable: the policy names logical
+# columns, while the scan it filters is asked for the stored ones.
+statement ok
+CREATE TABLE mid (a INTEGER, g VARCHAR GENERATED ALWAYS AS ('x'), b INTEGER);
+
+statement ok
+INSERT INTO mid (a, b) VALUES (1, 10), (2, 20);
+
+statement ok
+CALL enable_rls('mid');
+
+statement ok
+CALL create_policy('b_10', 'mid', 'b = 10');
+
+query III
+SELECT a, g, b FROM mid;
+----
+1	x	10

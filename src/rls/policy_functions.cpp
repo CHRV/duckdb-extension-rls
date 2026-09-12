@@ -35,11 +35,9 @@ static RLSTableKey ResolveKeyFromTableArgs(ClientContext &context, const vector<
 	return ResolveRLSTableKey(context, inputs[first_arg].ToString());
 }
 
-static void GetTableSchema(ClientContext &context, const RLSTableKey &key, vector<string> &names,
-                           vector<LogicalType> &types) {
+static const ColumnList &GetTableColumns(ClientContext &context, const RLSTableKey &key) {
 	auto &entry = Catalog::GetEntry<TableCatalogEntry>(context, key.catalog, key.schema, key.table);
-	names = entry.GetColumns().GetColumnNames();
-	types = entry.GetColumns().GetColumnTypes();
+	return entry.GetColumns();
 }
 
 //! Every management function returns a single boolean row, so they share this state.
@@ -152,14 +150,11 @@ static unique_ptr<FunctionData> CreatePolicyBind(ClientContext &context, TableFu
 
 	// Validate both expressions against the real table schema now. A policy that cannot be bound
 	// must be rejected here - accepting it would leave the table unfiltered at query time.
-	vector<string> column_names;
-	vector<LogicalType> column_types;
-	GetTableSchema(context, result->key, column_names, column_types);
-	auto bound_using =
-	    BindRLSExpression(context, result->policy.using_expr, result->key.table, column_names, column_types, true);
+	auto &columns = GetTableColumns(context, result->key);
+	auto bound_using = BindRLSExpression(context, result->policy.using_expr, result->key.table, columns, true);
 	result->policy.has_subquery = bound_using.has_subquery;
 	if (!result->policy.check_expr.empty()) {
-		(void)BindRLSExpression(context, result->policy.check_expr, result->key.table, column_names, column_types);
+		(void)BindRLSExpression(context, result->policy.check_expr, result->key.table, columns);
 	}
 
 	AddSuccessColumn(return_types, names);
@@ -230,14 +225,11 @@ static unique_ptr<FunctionData> CreatePolicyStatementBind(ClientContext &context
 	result->policy.permissive = BooleanValue::Get(input.inputs[4]);
 	result->policy.command = RLSCommandFromString(input.inputs[5].ToString());
 
-	vector<string> column_names;
-	vector<LogicalType> column_types;
-	GetTableSchema(context, result->key, column_names, column_types);
-	auto bound_using =
-	    BindRLSExpression(context, result->policy.using_expr, result->key.table, column_names, column_types, true);
+	auto &columns = GetTableColumns(context, result->key);
+	auto bound_using = BindRLSExpression(context, result->policy.using_expr, result->key.table, columns, true);
 	result->policy.has_subquery = bound_using.has_subquery;
 	if (!result->policy.check_expr.empty()) {
-		(void)BindRLSExpression(context, result->policy.check_expr, result->key.table, column_names, column_types);
+		(void)BindRLSExpression(context, result->policy.check_expr, result->key.table, columns);
 	}
 
 	AddSuccessColumn(return_types, names);

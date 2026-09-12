@@ -136,9 +136,6 @@ static unique_ptr<Expression> CombineWith(unique_ptr<Expression> left, unique_pt
 static unique_ptr<Expression> BuildCheckPredicate(ClientContext &context, const RLSTableState &state,
                                                   RLSCommand command, TableCatalogEntry &table,
                                                   const NewRowLayout &layout) {
-	auto column_names = table.GetColumns().GetColumnNames();
-	auto column_types = table.GetColumns().GetColumnTypes();
-
 	unique_ptr<Expression> permissive;
 	unique_ptr<Expression> restrictive;
 	bool has_permissive = false;
@@ -159,7 +156,7 @@ static unique_ptr<Expression> BuildCheckPredicate(ClientContext &context, const 
 			    policy.name, table.name);
 		}
 		auto &expression = policy.check_expr.empty() ? policy.using_expr : policy.check_expr;
-		auto bound = BindRLSExpression(context, expression, table.name, column_names, column_types);
+		auto bound = BindRLSExpression(context, expression, table.name, table.GetColumns());
 		RewireOntoNewRow(bound.expression, bound.referenced_columns, layout, table, policy.name);
 
 		if (policy.permissive) {
@@ -187,8 +184,6 @@ static unique_ptr<Expression> BuildCheckPredicate(ClientContext &context, const 
 static bool UpdateNeedsCheck(ClientContext &context, const RLSTableState &state, TableCatalogEntry &table,
                              const LogicalUpdate &update) {
 	auto &columns = table.GetColumns();
-	auto column_names = columns.GetColumnNames();
-	auto column_types = columns.GetColumnTypes();
 
 	unordered_set<idx_t> assigned;
 	for (auto &physical : update.columns) {
@@ -204,7 +199,7 @@ static bool UpdateNeedsCheck(ClientContext &context, const RLSTableState &state,
 		if (!policy.check_expr.empty()) {
 			return true;
 		}
-		auto bound = BindRLSExpression(context, policy.using_expr, table.name, column_names, column_types, true);
+		auto bound = BindRLSExpression(context, policy.using_expr, table.name, columns, true);
 		for (auto referenced : bound.referenced_columns) {
 			if (assigned.count(referenced) > 0) {
 				return true;

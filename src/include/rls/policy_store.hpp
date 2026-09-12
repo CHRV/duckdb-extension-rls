@@ -124,14 +124,16 @@ RLSTableKey RLSTableKeyFor(const TableCatalogEntry &entry);
 struct BoundRLSExpression {
 	unique_ptr<Expression> expression;
 	bool has_subquery = false;
-	//! Physical table column index for each binding index used inside the expression: a
-	//! BoundColumnRefExpression with binding.column_index == k reads physical column
+	//! Logical table column index for each binding index used inside the expression: a
+	//! BoundColumnRefExpression with binding.column_index == k reads logical column
 	//! referenced_columns[k]. The binder numbers bindings in order of first reference rather than
-	//! by physical position, so this mapping is the only reliable way back to the table columns.
+	//! by column position, so this mapping is the only reliable way back to the table columns.
+	//! Logical rather than physical because that is the space a table's columns are named in, and
+	//! the one a table scan identifies its own columns in.
 	vector<idx_t> referenced_columns;
 };
 
-//! Parses and binds a policy expression against the given table schema. Throws on any failure,
+//! Parses and binds a policy expression against the given table's columns. Throws on any failure,
 //! which is what keeps a malformed policy from silently disabling row filtering.
 //!
 //! A bound subquery cannot be executed where the optimizer injects it - the binder flattens
@@ -139,7 +141,6 @@ struct BoundRLSExpression {
 //! reported on the result for the caller to handle, or refused outright. The read path handles it
 //! by replacing the scan with a sub-plan; every other caller refuses.
 BoundRLSExpression BindRLSExpression(ClientContext &context, const string &expression, const string &table_alias,
-                                     const vector<string> &column_names, const vector<LogicalType> &column_types,
-                                     bool allow_subqueries = false);
+                                     const ColumnList &columns, bool allow_subqueries = false);
 
 } // namespace duckdb

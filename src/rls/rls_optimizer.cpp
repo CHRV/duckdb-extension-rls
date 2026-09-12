@@ -25,20 +25,21 @@ namespace duckdb {
 // Rewiring a bound policy expression onto a scan
 //===--------------------------------------------------------------------===//
 
-//! Makes sure every physical column the policy reads is part of the scan's projection, and returns
-//! the resulting projection position for each of them.
+//! Makes sure every column the policy reads is part of the scan's projection, and returns the
+//! resulting projection position for each of them. A table scan identifies its columns the same way
+//! a policy does, by logical index, and maps them to storage itself.
 static vector<idx_t> EnsureColumnsProjected(LogicalGet &get, const vector<idx_t> &referenced_columns) {
 	vector<idx_t> mapping;
-	for (auto physical_index : referenced_columns) {
+	for (auto column_index : referenced_columns) {
 		idx_t projection_index = DConstants::INVALID_INDEX;
 		for (idx_t i = 0; i < get.GetColumnIds().size(); i++) {
-			if (get.GetColumnIds()[i] == ColumnIndex(physical_index)) {
+			if (get.GetColumnIds()[i] == ColumnIndex(column_index)) {
 				projection_index = i;
 				break;
 			}
 		}
 		if (projection_index == DConstants::INVALID_INDEX) {
-			get.AddColumnId(physical_index);
+			get.AddColumnId(column_index);
 			get.ResolveOperatorTypes();
 			projection_index = get.GetColumnIds().size() - 1;
 		}
@@ -82,8 +83,8 @@ static unique_ptr<Expression> CombineWith(unique_ptr<Expression> left, unique_pt
 //! Returns a constant FALSE when no permissive policy applies to the command, so that enabling RLS
 //! without granting anything denies every row instead of letting them all through.
 static unique_ptr<Expression> BuildRLSPredicate(ClientContext &context, const RLSTableState &state,
-                                                RLSCommand command, LogicalGet &get, const string &table_alias,
-                                                idx_t scan_table_index) {
+                                                RLSCommand command, LogicalGet &get, TableCatalogEntry &table,
+                                                const string &table_alias, idx_t scan_table_index) {
 	unique_ptr<Expression> permissive;
 	unique_ptr<Expression> restrictive;
 	bool has_permissive = false;
@@ -94,7 +95,7 @@ static unique_ptr<Expression> BuildRLSPredicate(ClientContext &context, const RL
 		}
 		// Deliberately not guarded by try/catch: a policy that no longer binds - because a column
 		// was renamed or dropped, say - has to fail the query rather than silently stop filtering.
-		auto bound = BindRLSExpression(context, policy.using_expr, table_alias, get.names, get.returned_types);
+		auto bound = BindRLSExpression(context, policy.using_expr, table_alias, table.GetColumns());
 		auto mapping = EnsureColumnsProjected(get, bound.referenced_columns);
 		RewireOntoScan(*bound.expression, scan_table_index, mapping);
 
@@ -122,14 +123,14 @@ static unique_ptr<Expression> BuildRLSPredicate(ClientContext &context, const RL
 //! pulled in for the predicate cannot collide with anything, and the projection republishes the
 //! original table index and output width so that RLS stays invisible to the rest of the plan.
 static void WrapGetWithRLSFilter(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan, LogicalGet &get,
-                                 const RLSTableState &state, RLSCommand command, const string &table_alias) {
+                                 const RLSTableState &state, RLSCommand command, TableCatalogEntry &table) {
 	idx_t original_table_index = get.table_index;
 	idx_t original_output_size = get.GetColumnIds().size();
 
 	idx_t scan_table_index = input.optimizer.binder.GenerateTableIndex();
 	get.table_index = scan_table_index;
 
-	auto predicate = BuildRLSPredicate(input.context, state, command, get, table_alias, scan_table_index);
+	auto predicate = BuildRLSPredicate(input.context, state, command, get, table, table.name, scan_table_index);
 
 	auto filter = make_uniq<LogicalFilter>(std::move(predicate));
 	filter->children.emplace_back(std::move(plan));
@@ -248,7 +249,7 @@ static void ApplyRLSToQueryPlan(OptimizerExtensionInput &input, unique_ptr<Logic
 					rls_state.expanding.erase(key);
 					return;
 				}
-				WrapGetWithRLSFilter(input, plan, get, state, command, table->name);
+				WrapGetWithRLSFilter(input, plan, get, state, command, *table);
 				// plan now points at the projection just built; its child is the scan we already
 				// handled, so there is nothing left to descend into here.
 				return;
