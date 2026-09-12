@@ -25,6 +25,11 @@ public:
 	//! Every known table, with pending changes applied, for introspection.
 	vector<pair<RLSTableKey, RLSTableState>> List(ClientContext &context);
 
+	//! Refuses a query that would run with enforcement switched off. Enforcement is an optimizer
+	//! pass, so a session that disabled the optimizer - or just the extension optimizers - would
+	//! read every protected table unfiltered.
+	void QueryBegin(ClientContext &context) override;
+
 	void TransactionCommit(MetaTransaction &transaction, ClientContext &context) override;
 	void TransactionRollback(MetaTransaction &transaction, ClientContext &context,
 	                         optional_ptr<ErrorData> error) override;
@@ -32,6 +37,8 @@ public:
 private:
 	//! State of a table including pending changes, whether or not RLS is enabled on it.
 	RLSTableState VisibleState(ClientContext &context, const RLSTableKey &key, bool &known);
+	//! Whether any table is protected, counting what this transaction has not committed yet.
+	bool AnyTableProtected(ClientContext &context);
 
 	vector<RLSOperation> pending;
 };

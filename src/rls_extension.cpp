@@ -4,11 +4,24 @@
 
 #include "duckdb.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/planner/extension_callback.hpp"
 #include "rls/policy_functions.hpp"
+#include "rls/policy_transaction.hpp"
 #include "rls/rls_optimizer.hpp"
 #include "rls/statement_parser.hpp"
 
 namespace duckdb {
+
+//! The transaction state carries the guard that refuses a query running with enforcement switched
+//! off, and a ClientContextState only gets its hooks called once it is registered. Registering it
+//! when the connection opens rather than when RLS is first touched is what makes the guard cover a
+//! session's very first statement.
+class RLSConnectionCallback : public ExtensionCallback {
+public:
+	void OnConnectionOpened(ClientContext &context) override {
+		RLSTransactionState::Get(context);
+	}
+};
 
 static void LoadInternal(DatabaseInstance &instance) {
 	// Policies live in the DatabaseInstance object cache rather than in SQL tables, so there is no
@@ -18,6 +31,7 @@ static void LoadInternal(DatabaseInstance &instance) {
 	auto &config = DBConfig::GetConfig(instance);
 	config.optimizer_extensions.push_back(RLSOptimizerExtension());
 	config.parser_extensions.push_back(RLSParserExtension());
+	config.extension_callbacks.push_back(make_uniq<RLSConnectionCallback>());
 }
 
 void RlsExtension::Load(DuckDB &db) {

@@ -155,3 +155,61 @@ INSERT INTO keyed VALUES (4, 'bob', 'd') ON CONFLICT DO NOTHING;
 ----
 new row violates row-level security policy
 
+# Enforcement is an optimizer pass, so turning the optimizer off would turn it off. That is
+# refused, and the setting is put back so the session stays usable.
+statement ok
+PRAGMA disable_optimizer;
+
+statement error
+SELECT count(*) FROM keyed;
+----
+row-level security
+
+query I
+SELECT count(*) FROM keyed;
+----
+2
+
+statement ok
+SET disabled_optimizers = 'extension';
+
+statement error
+SELECT count(*) FROM keyed;
+----
+row-level security
+
+query I
+SELECT count(*) FROM keyed;
+----
+2
+
+# Disabling an unrelated optimizer is nobody's business but the user's.
+statement ok
+SET disabled_optimizers = 'filter_pushdown';
+
+query I
+SELECT count(*) FROM keyed;
+----
+2
+
+statement ok
+SET disabled_optimizers = '';
+
+
+# The guard has to cover a session's very first statement, so the state that carries it is
+# registered when the connection opens rather than when the session first touches a policy.
+statement ok con1
+PRAGMA disable_optimizer;
+
+statement error con1
+SELECT count(*) FROM keyed;
+----
+row-level security
+
+statement ok con1
+SET rls_user = 'alice';
+
+query I con1
+SELECT count(*) FROM keyed;
+----
+2

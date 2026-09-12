@@ -1,7 +1,10 @@
 #include "rls/policy_transaction.hpp"
 
+#include "duckdb/common/enums/optimizer_type.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/main/client_config.hpp"
+#include "duckdb/main/config.hpp"
 
 #include <algorithm>
 
@@ -94,6 +97,41 @@ vector<pair<RLSTableKey, RLSTableState>> RLSTransactionState::List(ClientContext
 		          return lhs.first.ToString() < rhs.first.ToString();
 	          });
 	return committed;
+}
+
+bool RLSTransactionState::AnyTableProtected(ClientContext &context) {
+	if (RLSPolicyStore::Get(context).HasEnabledTable()) {
+		return true;
+	}
+	for (auto &op : pending) {
+		if (op.type == RLSOperationType::ENABLE_TABLE) {
+			return true;
+		}
+	}
+	return false;
+}
+
+void RLSTransactionState::QueryBegin(ClientContext &context) {
+	if (!AnyTableProtected(context)) {
+		return;
+	}
+	auto &client_config = ClientConfig::GetConfig(context);
+	auto &db_config = DBConfig::GetConfig(context);
+	auto optimizer_off = !client_config.enable_optimizer;
+	auto extension_off = db_config.options.disabled_optimizers.count(OptimizerType::EXTENSION) > 0;
+	if (!optimizer_off && !extension_off) {
+		return;
+	}
+	// Putting the setting back before refusing is what keeps the session usable: the query that
+	// would have run unprotected is the one that fails, and the next one runs normally. Leaving it
+	// off would make even the statement that turns it back on unrunnable.
+	client_config.enable_optimizer = true;
+	db_config.options.disabled_optimizers.erase(OptimizerType::EXTENSION);
+	throw PermissionException(
+	    "row-level security is applied while the query is optimized, so running without the optimizer would run "
+	    "without it. %s has been reset and the query refused; disable row-level security on every table it "
+	    "protects if the query really has to run unoptimized.",
+	    optimizer_off ? "enable_optimizer" : "disabled_optimizers");
 }
 
 void RLSTransactionState::TransactionCommit(MetaTransaction &, ClientContext &context) {

@@ -99,6 +99,17 @@ void RLSPolicyStore::Apply(const vector<RLSOperation> &operations) {
 	for (auto &operation : operations) {
 		ApplyRLSOperation(tables[operation.key], operation);
 	}
+	idx_t enabled = 0;
+	for (auto &entry : tables) {
+		if (entry.second.enabled) {
+			enabled++;
+		}
+	}
+	enabled_tables = enabled;
+}
+
+bool RLSPolicyStore::HasEnabledTable() const {
+	return enabled_tables > 0;
 }
 
 bool RLSPolicyStore::TryGetState(const RLSTableKey &key, RLSTableState &result) {

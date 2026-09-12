@@ -1,6 +1,7 @@
 #pragma once
 
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
+#include "duckdb/common/atomic.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/unordered_map.hpp"
 #include "duckdb/main/client_context.hpp"
@@ -103,10 +104,14 @@ public:
 	bool TryGetState(const RLSTableKey &key, RLSTableState &result);
 	//! Snapshot of every registered table.
 	vector<pair<RLSTableKey, RLSTableState>> List();
+	//! Whether RLS is enabled on any table at all. Cheap on purpose: it is read once per query, to
+	//! decide whether enforcement has anything to protect.
+	bool HasEnabledTable() const;
 
 private:
 	mutex store_lock;
 	unordered_map<RLSTableKey, RLSTableState, RLSTableKeyHash> tables;
+	atomic<idx_t> enabled_tables {0};
 };
 
 //! Resolves a user-supplied table reference to a canonical key, throwing if the table does not
