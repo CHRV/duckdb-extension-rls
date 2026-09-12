@@ -109,3 +109,49 @@ UPDATE targets SET title = 'z' WHERE id IN (SELECT id FROM targets WHERE owner =
 
 statement ok
 CALL drop_policy('visible', 'targets');
+
+# INSERT ... ON CONFLICT DO UPDATE modifies the conflicting row inside the insert operator: there
+# is no scan to filter and no new-row layout to check, so it is refused rather than let through.
+statement ok
+CREATE TABLE keyed (id INTEGER PRIMARY KEY, owner VARCHAR, title VARCHAR);
+
+statement ok
+INSERT INTO keyed VALUES (1, 'alice', 'a'), (2, 'bob', 'b');
+
+statement ok
+ALTER TABLE keyed ENABLE ROW LEVEL SECURITY;
+
+statement ok
+CREATE POLICY own ON keyed USING (owner = rls_current_user()) WITH CHECK (owner = rls_current_user());
+
+statement error
+INSERT INTO keyed VALUES (2, 'alice', 'pwned') ON CONFLICT (id) DO UPDATE SET title = excluded.title;
+----
+ON CONFLICT
+
+statement error
+INSERT OR REPLACE INTO keyed VALUES (2, 'alice', 'pwned');
+----
+ON CONFLICT
+
+query II
+SELECT id, title FROM keyed ORDER BY id;
+----
+1	a
+
+# DO NOTHING writes nothing, so there is nothing to check: the fresh row is inserted and checked,
+# the conflicting one is skipped.
+statement ok
+INSERT INTO keyed VALUES (2, 'alice', 'skipped'), (3, 'alice', 'c') ON CONFLICT DO NOTHING;
+
+query II
+SELECT id, title FROM keyed ORDER BY id;
+----
+1	a
+3	c
+
+statement error
+INSERT INTO keyed VALUES (4, 'bob', 'd') ON CONFLICT DO NOTHING;
+----
+new row violates row-level security policy
+

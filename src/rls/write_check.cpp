@@ -3,6 +3,7 @@
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/unordered_set.hpp"
+#include "duckdb/parser/statement/insert_statement.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
@@ -221,6 +222,19 @@ void ApplyRLSWriteChecks(OptimizerExtensionInput &input, unique_ptr<LogicalOpera
 		if (!plan->children.empty() &&
 		    RLSTransactionState::Get(input.context)
 		        .TryGetEnabledState(input.context, RLSTableKeyFor(table), state)) {
+			// The ON CONFLICT branch updates the conflicting row inside the insert operator, against
+			// the table itself: there is no scan to filter, so the row it overwrites need not have
+			// been visible, and the new row it forms is not the tuple the check was built for. The
+			// parser turns INSERT OR REPLACE into the same thing. Neither can be enforced, so
+			// neither is allowed to run.
+			if (is_insert && plan->Cast<LogicalInsert>().action_type == OnConflictAction::UPDATE) {
+				throw NotImplementedException(
+				    "INSERT ... ON CONFLICT DO UPDATE, and the INSERT OR REPLACE it also backs, modify the "
+				    "conflicting row inside the insert itself, where row-level security on table '%s' can be "
+				    "applied neither as a filter nor as a check. Use a plain INSERT, an UPDATE, or ON CONFLICT "
+				    "DO NOTHING.",
+				    table.name);
+			}
 			if (is_insert || UpdateNeedsCheck(input.context, state, table, plan->Cast<LogicalUpdate>())) {
 				auto &child = *plan->children[0];
 				// Operator types are not resolved this early in optimization, and the layout needs
