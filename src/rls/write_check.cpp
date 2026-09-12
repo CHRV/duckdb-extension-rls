@@ -51,18 +51,29 @@ static NewRowLayout LayoutForInsert(LogicalInsert &insert, LogicalOperator &chil
 	return layout;
 }
 
-static NewRowLayout LayoutForUpdate(LogicalUpdate &update, LogicalOperator &child) {
+static NewRowLayout LayoutForUpdate(LogicalUpdate &update) {
 	NewRowLayout layout;
 	auto &columns = update.table.GetColumns();
 	layout.values.resize(columns.LogicalColumnCount());
 
-	// The child produces the new value of each SET column, in the order of update.columns,
-	// followed by the row id. Columns the statement does not set keep their old value, which the
-	// child does not carry - those stay null here and are reported as unsupported.
-	auto bindings = child.GetColumnBindings();
-	for (idx_t i = 0; i < update.columns.size() && i < bindings.size(); i++) {
-		auto logical = columns.GetColumn(update.columns[i]).Logical().index;
-		layout.values[logical] = make_uniq<BoundColumnRefExpression>(child.types[i], bindings[i]);
+	// The update carries one expression per SET column, in the order of update.columns: either a
+	// reference into the child projection that computes the new value, or DEFAULT, which the
+	// projection does not carry at all. Walking the child's outputs by position would therefore
+	// shift every column after a DEFAULT onto another column's value, and RETURNING - which has the
+	// binder project the whole row - shifts them too. The expressions are the mapping.
+	// Columns the statement does not set keep their old value, which the child does not carry -
+	// those stay null here and are reported as unsupported.
+	for (idx_t i = 0; i < update.columns.size() && i < update.expressions.size(); i++) {
+		auto physical = update.columns[i];
+		auto logical = columns.GetColumn(physical).Logical().index;
+		auto &expression = *update.expressions[i];
+		if (expression.type == ExpressionType::VALUE_DEFAULT) {
+			if (physical.index < update.bound_defaults.size()) {
+				layout.values[logical] = update.bound_defaults[physical.index]->Copy();
+			}
+			continue;
+		}
+		layout.values[logical] = expression.Copy();
 	}
 	return layout;
 }
@@ -81,6 +92,7 @@ static void RewireOntoNewRow(unique_ptr<Expression> &expr, const vector<idx_t> &
 			throw InternalException("RLS check expression references an unmapped column binding");
 		}
 		auto logical_index = referenced_columns[col_ref.binding.column_index];
+		auto &column = table.GetColumns().GetColumn(LogicalIndex(logical_index));
 		if (logical_index >= layout.values.size() || !layout.values[logical_index]) {
 			// Refusing is the safe answer: evaluating the check without this column would silently
 			// weaken it.
@@ -88,7 +100,16 @@ static void RewireOntoNewRow(unique_ptr<Expression> &expr, const vector<idx_t> &
 			    "RLS policy '%s' on table '%s' checks column '%s', which this statement does not "
 			    "provide a new value for. Include the column in the statement, or scope the policy "
 			    "to the commands it can be checked for.",
-			    policy_name, table.name, table.GetColumns().GetColumn(LogicalIndex(logical_index)).Name());
+			    policy_name, table.name, column.Name());
+		}
+		// A volatile DEFAULT is evaluated once here and again by the write, so the value the check
+		// approved is not the value that gets stored. Refusing is the only honest answer.
+		if (layout.values[logical_index]->IsVolatile()) {
+			throw NotImplementedException(
+			    "RLS policy '%s' on table '%s' checks column '%s', whose value comes from a volatile DEFAULT "
+			    "expression. The check and the write would each evaluate it, so the row that ends up stored "
+			    "is not the row that was checked. Give the column an explicit value in the statement.",
+			    policy_name, table.name, column.Name());
 		}
 		expr = layout.values[logical_index]->Copy();
 		return;
@@ -241,7 +262,7 @@ void ApplyRLSWriteChecks(OptimizerExtensionInput &input, unique_ptr<LogicalOpera
 				// the child's output types to build column references against it.
 				child.ResolveOperatorTypes();
 				auto layout = is_insert ? LayoutForInsert(plan->Cast<LogicalInsert>(), child)
-				                        : LayoutForUpdate(plan->Cast<LogicalUpdate>(), child);
+				                        : LayoutForUpdate(plan->Cast<LogicalUpdate>());
 				auto command = is_insert ? RLSCommand::INSERT : RLSCommand::UPDATE;
 				auto predicate = BuildCheckPredicate(input.context, state, command, table, layout);
 				GuardWriteSource(input.context, *plan, table, std::move(predicate));

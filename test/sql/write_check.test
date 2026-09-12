@@ -248,3 +248,97 @@ query III
 SELECT id, dept, tag FROM e;
 ----
 1	10	y
+
+# SET col = DEFAULT contributes no expression to the projection the update reads its new values
+# from, so pairing SET columns with that projection's outputs by position would check the wrong
+# column - here it would compare the new tag against the policy on dept.
+statement ok
+CREATE TABLE sd (id INTEGER, dept INTEGER DEFAULT 20, tag VARCHAR);
+
+statement ok
+INSERT INTO sd VALUES (1, 10, 'x');
+
+statement ok
+CALL enable_rls('sd');
+
+statement ok
+CALL create_policy('dept_10', 'sd', 'dept = 10');
+
+statement error
+UPDATE sd SET dept = DEFAULT, tag = 'y';
+----
+new row violates row-level security policy
+
+query III
+SELECT id, dept, tag FROM sd;
+----
+1	10	x
+
+# A DEFAULT the policy does admit goes through, and the stored row is the one that was checked.
+statement ok
+CREATE TABLE sd2 (id INTEGER, dept INTEGER DEFAULT 10, tag VARCHAR);
+
+statement ok
+INSERT INTO sd2 VALUES (1, 10, 'x');
+
+statement ok
+CALL enable_rls('sd2');
+
+statement ok
+CALL create_policy('dept_10', 'sd2', 'dept = 10');
+
+statement ok
+UPDATE sd2 SET dept = DEFAULT, tag = 'y';
+
+query III
+SELECT id, dept, tag FROM sd2;
+----
+1	10	y
+
+# A volatile DEFAULT cannot be checked at all: the guard evaluates it once and the write evaluates
+# it again, so the value the policy approved would not be the value stored.
+statement ok
+CREATE SEQUENCE seq;
+
+statement ok
+CREATE TABLE vd (id INTEGER DEFAULT nextval('seq'), tag VARCHAR);
+
+statement ok
+CALL enable_rls('vd');
+
+statement ok
+CALL create_policy('even_ids', 'vd', 'id % 2 = 0');
+
+statement error
+INSERT INTO vd (tag) VALUES ('x');
+----
+volatile
+
+# Supplying the column explicitly is checkable, and the sequence was left alone.
+statement error
+INSERT INTO vd VALUES (1, 'x');
+----
+new row violates row-level security policy
+
+statement ok
+INSERT INTO vd VALUES (2, 'x');
+
+query I
+SELECT nextval('seq');
+----
+1
+
+# A policy that does not read the column does not care what its DEFAULT is.
+statement ok
+CALL drop_policy('even_ids', 'vd');
+
+statement ok
+CALL create_policy('tag_x', 'vd', 'tag = ''x''');
+
+statement ok
+INSERT INTO vd (tag) VALUES ('x');
+
+query I
+SELECT count(*) FROM vd;
+----
+2
