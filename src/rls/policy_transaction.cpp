@@ -112,7 +112,8 @@ bool RLSTransactionState::AnyTableProtected(ClientContext &context) {
 }
 
 void RLSTransactionState::QueryBegin(ClientContext &context) {
-	if (!AnyTableProtected(context)) {
+	protecting_anything = AnyTableProtected(context);
+	if (!protecting_anything) {
 		return;
 	}
 	auto &client_config = ClientConfig::GetConfig(context);
@@ -132,6 +133,20 @@ void RLSTransactionState::QueryBegin(ClientContext &context) {
 	    "without it. %s has been reset and the query refused; disable row-level security on every table it "
 	    "protects if the query really has to run unoptimized.",
 	    optimizer_off ? "enable_optimizer" : "disabled_optimizers");
+}
+
+bool RLSTransactionState::CanRequestRebind() {
+	return protecting_anything;
+}
+
+RebindQueryInfo RLSTransactionState::OnExecutePrepared(ClientContext &, PreparedStatementCallbackInfo &,
+                                                       RebindQueryInfo current_rebind) {
+	return protecting_anything ? RebindQueryInfo::ATTEMPT_TO_REBIND : current_rebind;
+}
+
+RebindQueryInfo RLSTransactionState::OnRebindPreparedStatement(ClientContext &, BindPreparedStatementCallbackInfo &,
+                                                               RebindQueryInfo current_rebind) {
+	return protecting_anything ? RebindQueryInfo::ATTEMPT_TO_REBIND : current_rebind;
 }
 
 void RLSTransactionState::TransactionCommit(MetaTransaction &, ClientContext &context) {

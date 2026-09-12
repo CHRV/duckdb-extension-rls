@@ -30,6 +30,15 @@ public:
 	//! read every protected table unfiltered.
 	void QueryBegin(ClientContext &context) override;
 
+	//! A statement prepared before a policy existed carries a plan with no filter in it, and policy
+	//! changes are invisible to the catalog version DuckDB watches to decide on a rebind. So while
+	//! any table is protected, a prepared statement is re-planned on execution rather than replayed.
+	bool CanRequestRebind() override;
+	RebindQueryInfo OnExecutePrepared(ClientContext &context, PreparedStatementCallbackInfo &info,
+	                                  RebindQueryInfo current_rebind) override;
+	RebindQueryInfo OnRebindPreparedStatement(ClientContext &context, BindPreparedStatementCallbackInfo &info,
+	                                          RebindQueryInfo current_rebind) override;
+
 	void TransactionCommit(MetaTransaction &transaction, ClientContext &context) override;
 	void TransactionRollback(MetaTransaction &transaction, ClientContext &context,
 	                         optional_ptr<ErrorData> error) override;
@@ -41,6 +50,9 @@ private:
 	bool AnyTableProtected(ClientContext &context);
 
 	vector<RLSOperation> pending;
+	//! Whether any table was protected when the current query began. CanRequestRebind carries no
+	//! context to look it up with, and QueryBegin runs before anything is planned.
+	bool protecting_anything = false;
 };
 
 } // namespace duckdb

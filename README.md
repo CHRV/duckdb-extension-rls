@@ -140,9 +140,35 @@ transaction: a transaction sees its own policy changes immediately, `COMMIT` pub
 | `write_check.test` | WITH CHECK on INSERT and UPDATE |
 | `expressions.test` | What a policy expression may contain |
 | `subqueries.test` | Subqueries in USING, including correlated and nested RLS |
+| `enforcement.test` | RETURNING, ON CONFLICT, per-scan commands, optimizer settings, PREPARE |
 
 The filter is keyed off the bound catalog entry rather than the scan function name, so index scans
 and scans into attached databases are covered as well.
+
+## How enforcement holds
+
+Which policies apply to a scan is decided by what the statement does to *that* table, not by what
+the statement is: the target of an `UPDATE` or `DELETE` is governed by the policies for that
+command, and every table the statement merely reads - including a second reference to the target
+inside a subquery - by its `SELECT` policies, as in PostgreSQL. A `RETURNING` clause leaves a
+projection above the write and changes none of this.
+
+Three shapes cannot be enforced and are refused rather than allowed through:
+
+- `INSERT ... ON CONFLICT DO UPDATE`, and the `INSERT OR REPLACE` that is built on it. The
+  conflicting row is modified inside the insert operator, against the table directly: no scan for
+  the filter to sit on, and a tuple the check was not built for. `DO NOTHING` is fine - it writes
+  nothing, and the rows it does insert are checked.
+- A column whose new value comes from a **volatile** `DEFAULT` that a policy reads. The check and
+  the write would each evaluate it, so the row that gets stored is not the row that was checked.
+- A policy over a **generated column**, refused when the policy is declared. Such a column is
+  computed above the scan and stored nowhere, so neither the filter nor the check can reach it.
+
+Because policies are applied while the query is optimized, a session that disabled the optimizer
+would read every protected table unfiltered. `PRAGMA disable_optimizer` and
+`SET disabled_optimizers = 'extension'` are therefore refused while any table is protected: the
+setting is put back and the query fails. Disable RLS on the tables involved if a query really has
+to run unoptimized. Any other optimizer can be disabled freely.
 
 ## What a policy expression may contain
 
@@ -198,9 +224,10 @@ subquery are refused when the policy is declared - as they are in PostgreSQL.
   enforcement of a decision the embedding application has already made, not authentication.
 - **Dropping a table does not drop its policies.** A table recreated under the same name comes back
   protected; release the name with `drop_policy`. This errs towards denying rows.
-- **A prepared statement does not pick up policy changes.** The identity is re-read on every
-  execution, but the set of policies is baked into the cached plan; DuckDB only re-plans when the
-  catalog version changes and an extension cannot bump it. Re-prepare after changing policies.
+- **A prepared statement is re-planned on every execution while any table is protected.** Policy
+  changes are invisible to the catalog version DuckDB watches to decide on a rebind, and a
+  statement prepared before a policy existed holds a plan with no filter in it. Asking for the
+  rebind is what closes that, at the cost of the plan caching `PREPARE` would otherwise buy.
 - **No subqueries in `WITH CHECK`**, for the reason given above.
 
 ## Running the tests

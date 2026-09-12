@@ -213,3 +213,34 @@ query I con1
 SELECT count(*) FROM keyed;
 ----
 2
+
+# A statement prepared before RLS was enabled must not keep its unfiltered plan.
+statement ok
+CREATE TABLE later (id INTEGER, owner VARCHAR);
+
+statement ok
+INSERT INTO later VALUES (1, 'alice'), (2, 'bob');
+
+statement ok
+PREPARE p AS SELECT count(*) FROM later;
+
+query I
+EXECUTE p;
+----
+2
+
+statement ok
+ALTER TABLE later ENABLE ROW LEVEL SECURITY;
+
+query I
+EXECUTE p;
+----
+0
+
+statement ok
+CREATE POLICY own ON later USING (owner = rls_current_user());
+
+query I
+EXECUTE p;
+----
+1
