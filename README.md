@@ -153,6 +153,15 @@ command, and every table the statement merely reads - including a second referen
 inside a subquery - by its `SELECT` policies, as in PostgreSQL. A `RETURNING` clause leaves a
 projection above the write and changes none of this.
 
+A `WITH CHECK` is evaluated against the row as it will be, including the columns the statement
+leaves alone. Those are not carried in an update's plan, so the rest of the row is projected into
+it - the same rewrite the binder performs for `RETURNING` - which makes the update go through
+delete + insert instead of being applied in place. Only an `UPDATE` whose checks read a column it
+does not assign pays for that. When no policy declares an explicit `WITH CHECK` the question does
+not arise at all: the rows reaching the write already passed the read filter built from the same
+policies, so if the statement assigns none of the columns those policies read, the new row is
+allowed for the same reason the old one was and nothing is evaluated.
+
 Three shapes cannot be enforced and are refused rather than allowed through:
 
 - `INSERT ... ON CONFLICT DO UPDATE`, and the `INSERT OR REPLACE` that is built on it. The
@@ -209,13 +218,6 @@ subquery are refused when the policy is declared - as they are in PostgreSQL.
 
 ## Known gaps
 
-- **An `UPDATE` cannot be checked against a column it does not assign.** For a policy without an
-  explicit `WITH CHECK` this never comes up: the rows reaching the write already passed the read
-  filter built from the same policies, so if the statement assigns none of the columns those
-  policies read, the new row is allowed for the same reason the old one was, and no check is
-  needed. With an explicit `WITH CHECK`, which may be stricter than `USING`, the check always has
-  to be evaluated - and the old values of unassigned columns are not carried in the update plan, so
-  the statement is refused rather than checked incompletely. Include the column in the `SET` list.
 - **No roles.** There is a single identity (`rls_user`), no `TO role` clause and no role hierarchy.
 - **No `DROP POLICY` statement**, for the reason given above. `drop_policy()` does the same thing.
 - **Policies are not persisted.** They live in memory for the lifetime of the database instance and

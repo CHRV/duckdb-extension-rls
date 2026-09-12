@@ -25,25 +25,22 @@ namespace duckdb {
 // Rewiring a bound policy expression onto a scan
 //===--------------------------------------------------------------------===//
 
-//! Makes sure every column the policy reads is part of the scan's projection, and returns the
-//! resulting projection position for each of them. A table scan identifies its columns the same way
-//! a policy does, by logical index, and maps them to storage itself.
+idx_t EnsureScanProjectsColumn(LogicalGet &get, idx_t column_index) {
+	for (idx_t i = 0; i < get.GetColumnIds().size(); i++) {
+		if (get.GetColumnIds()[i] == ColumnIndex(column_index)) {
+			return i;
+		}
+	}
+	get.AddColumnId(column_index);
+	get.ResolveOperatorTypes();
+	return get.GetColumnIds().size() - 1;
+}
+
+//! Positions in the scan's output of every column the policy reads, projecting what is missing.
 static vector<idx_t> EnsureColumnsProjected(LogicalGet &get, const vector<idx_t> &referenced_columns) {
 	vector<idx_t> mapping;
 	for (auto column_index : referenced_columns) {
-		idx_t projection_index = DConstants::INVALID_INDEX;
-		for (idx_t i = 0; i < get.GetColumnIds().size(); i++) {
-			if (get.GetColumnIds()[i] == ColumnIndex(column_index)) {
-				projection_index = i;
-				break;
-			}
-		}
-		if (projection_index == DConstants::INVALID_INDEX) {
-			get.AddColumnId(column_index);
-			get.ResolveOperatorTypes();
-			projection_index = get.GetColumnIds().size() - 1;
-		}
-		mapping.push_back(projection_index);
+		mapping.push_back(EnsureScanProjectsColumn(get, column_index));
 	}
 	return mapping;
 }
@@ -174,10 +171,7 @@ struct RLSPlanState {
 	unordered_set<RLSTableKey, RLSTableKeyHash> expanding;
 };
 
-//! The write operator identifies the rows it touches by their row id, so the scan feeding it is
-//! the one projecting that column. A second reference to the same table - in a subquery of the
-//! WHERE clause, say - carries no row id and is a read like any other.
-static bool ScanFeedsWrite(const LogicalGet &get) {
+bool ScanFeedsWrite(const LogicalGet &get) {
 	for (auto &column_id : get.GetColumnIds()) {
 		if (column_id.IsRowIdColumn()) {
 			return true;
@@ -283,9 +277,11 @@ static void RLSOptimizerEntryPoint(OptimizerExtensionInput &input, unique_ptr<Lo
 	}
 	// No try/catch here on purpose: swallowing an error would turn a broken policy into an
 	// unfiltered table scan.
+	// The write checks go first: completing the row an update checks means adding columns to the
+	// scan that feeds it, which the read filter is about to wrap behind a projection of its own.
+	ApplyRLSWriteChecks(input, plan);
 	RLSPlanState rls_state;
 	ApplyRLSToQueryPlan(input, plan, rls_state);
-	ApplyRLSWriteChecks(input, plan);
 }
 
 RLSOptimizerExtension::RLSOptimizerExtension() {

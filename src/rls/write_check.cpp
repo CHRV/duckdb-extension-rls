@@ -9,11 +9,13 @@
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
+#include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_insert.hpp"
 #include "duckdb/planner/operator/logical_update.hpp"
 #include "rls/policy_functions.hpp"
 #include "rls/policy_store.hpp"
 #include "rls/policy_transaction.hpp"
+#include "rls/rls_optimizer.hpp"
 
 namespace duckdb {
 
@@ -76,6 +78,86 @@ static NewRowLayout LayoutForUpdate(LogicalUpdate &update) {
 		layout.values[logical] = expression.Copy();
 	}
 	return layout;
+}
+
+//! The scan an update writes through, or null when the plan does not have the shape this rewrite
+//! needs. Only the scan carrying the row id feeds the write; another reference to the same table
+//! inside the WHERE clause is a read.
+static optional_ptr<LogicalGet> FindUpdateScan(LogicalOperator &op, const TableCatalogEntry &table) {
+	if (op.type == LogicalOperatorType::LOGICAL_GET) {
+		auto &get = op.Cast<LogicalGet>();
+		if (get.GetTable().get() == &table && ScanFeedsWrite(get)) {
+			return &get;
+		}
+		return nullptr;
+	}
+	for (auto &child : op.children) {
+		auto found = FindUpdateScan(*child, table);
+		if (found) {
+			return found;
+		}
+	}
+	return nullptr;
+}
+
+//! The rows reaching an update carry the new value of the columns it assigns, and nothing else. A
+//! WITH CHECK reading a column the statement leaves alone therefore has nothing to look at, even
+//! though the value it needs is sitting in the row being updated. This projects the rest of the row
+//! into the update, exactly as the binder itself does when a statement uses RETURNING: every column
+//! the statement does not set becomes an assignment of that column to its own old value.
+//!
+//! The update then has to go through delete + insert rather than being applied in place, which is
+//! also what the binder switches to in that case: an in-place update may not touch a column an
+//! index covers, and the row now nominally assigns every column.
+//!
+//! Returns false when the plan is not shaped the way the binder builds an update, leaving the
+//! caller to refuse the statement rather than check it against an incomplete row.
+static bool CompleteUpdateRow(LogicalUpdate &update) {
+	if (update.children.empty() || update.children[0]->type != LogicalOperatorType::LOGICAL_PROJECTION) {
+		return false;
+	}
+	auto &proj = update.children[0]->Cast<LogicalProjection>();
+	auto get = FindUpdateScan(proj, update.table);
+	if (!get) {
+		return false;
+	}
+
+	auto &columns = update.table.GetColumns();
+	physical_index_set_t assigned;
+	for (auto &physical : update.columns) {
+		assigned.insert(physical);
+	}
+
+	// The binder projects the row id after the new values, and the update operator reads it off the
+	// end of its input, so the columns being added have to go in ahead of it. Everything the update
+	// already references sits before that point, so those bindings are left alone.
+	idx_t insert_at = 0;
+	for (auto &expression : update.expressions) {
+		if (expression->type != ExpressionType::BOUND_COLUMN_REF) {
+			continue;
+		}
+		auto &binding = expression->Cast<BoundColumnRefExpression>().binding;
+		if (binding.table_index == proj.table_index) {
+			insert_at = MaxValue<idx_t>(insert_at, binding.column_index + 1);
+		}
+	}
+
+	for (auto &column : columns.Physical()) {
+		if (assigned.count(column.Physical()) > 0) {
+			continue;
+		}
+		auto position = EnsureScanProjectsColumn(*get, column.Logical().index);
+		update.expressions.push_back(
+		    make_uniq<BoundColumnRefExpression>(column.Type(), ColumnBinding(proj.table_index, insert_at)));
+		proj.expressions.insert(
+		    proj.expressions.begin() + NumericCast<int64_t>(insert_at),
+		    make_uniq<BoundColumnRefExpression>(column.Type(), ColumnBinding(get->table_index, position)));
+		update.columns.push_back(column.Physical());
+		insert_at++;
+	}
+	proj.ResolveOperatorTypes();
+	update.update_is_del_and_insert = true;
+	return true;
 }
 
 //===--------------------------------------------------------------------===//
@@ -209,6 +291,39 @@ static bool UpdateNeedsCheck(ClientContext &context, const RLSTableState &state,
 	return false;
 }
 
+//! Logical indices of every column read by the checks that will actually be evaluated.
+static unordered_set<idx_t> ColumnsTheChecksRead(ClientContext &context, const RLSTableState &state,
+                                                 TableCatalogEntry &table, RLSCommand command) {
+	unordered_set<idx_t> checked;
+	for (auto &policy : state.policies) {
+		if (!policy.AppliesTo(command)) {
+			continue;
+		}
+		auto &expression = policy.check_expr.empty() ? policy.using_expr : policy.check_expr;
+		auto bound = BindRLSExpression(context, expression, table.name, table.GetColumns(), true);
+		for (auto column : bound.referenced_columns) {
+			checked.insert(column);
+		}
+	}
+	return checked;
+}
+
+//! Whether the update already assigns every column its checks read.
+static bool UpdateCarriesCheckedColumns(ClientContext &context, const RLSTableState &state, TableCatalogEntry &table,
+                                        const LogicalUpdate &update) {
+	auto &columns = table.GetColumns();
+	unordered_set<idx_t> assigned;
+	for (auto &physical : update.columns) {
+		assigned.insert(columns.GetColumn(physical).Logical().index);
+	}
+	for (auto checked : ColumnsTheChecksRead(context, state, table, RLSCommand::UPDATE)) {
+		if (assigned.count(checked) == 0) {
+			return false;
+		}
+	}
+	return true;
+}
+
 //===--------------------------------------------------------------------===//
 // Rewriting the plan
 //===--------------------------------------------------------------------===//
@@ -252,6 +367,14 @@ void ApplyRLSWriteChecks(OptimizerExtensionInput &input, unique_ptr<LogicalOpera
 				    table.name);
 			}
 			if (is_insert || UpdateNeedsCheck(input.context, state, table, plan->Cast<LogicalUpdate>())) {
+				if (!is_insert) {
+					auto &update = plan->Cast<LogicalUpdate>();
+					if (!UpdateCarriesCheckedColumns(input.context, state, table, update)) {
+						// A failure here leaves the row incomplete, which RewireOntoNewRow reports
+						// against the column it could not find a value for.
+						CompleteUpdateRow(update);
+					}
+				}
 				auto &child = *plan->children[0];
 				// Operator types are not resolved this early in optimization, and the layout needs
 				// the child's output types to build column references against it.

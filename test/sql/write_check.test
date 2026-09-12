@@ -220,7 +220,8 @@ SELECT id, dept, tag FROM u ORDER BY id;
 1	10	y
 2	20	x
 
-# An explicit WITH CHECK is always evaluated, so an UPDATE has to carry the columns it reads.
+# An explicit WITH CHECK is always evaluated, against the row as it will be: a column the statement
+# does not assign keeps its old value, which is what the check then sees.
 statement ok
 CREATE TABLE e (id INTEGER, dept INTEGER, tag VARCHAR);
 
@@ -233,13 +234,19 @@ CALL enable_rls('e');
 statement ok
 CALL create_policy('checked', 'e', 'dept = 10', with_check='dept = 10');
 
-statement error
+query I
 UPDATE e SET tag = 'y';
 ----
-does not provide a new value for
+1
 
 statement ok
 UPDATE e SET tag = 'y', dept = 10;
+
+# Assigning it something the check refuses still fails.
+statement error
+UPDATE e SET dept = 20;
+----
+new row violates row-level security policy
 
 statement ok
 CALL disable_rls('e');
@@ -342,3 +349,104 @@ query I
 SELECT count(*) FROM vd;
 ----
 2
+
+# An UPDATE can be checked against a column it does not assign: the rest of the row is projected
+# into the update, so the check sees the value the row will actually hold.
+statement ok
+CREATE TABLE oc (id INTEGER, owner VARCHAR, tag VARCHAR);
+
+statement ok
+INSERT INTO oc VALUES (1, 'alice', 'x'), (2, 'bob', 'y');
+
+statement ok
+CALL enable_rls('oc');
+
+statement ok
+CALL create_policy('own', 'oc', 'owner = rls_current_user()', with_check := 'owner = rls_current_user()');
+
+statement ok
+SET rls_user = 'alice';
+
+query I
+UPDATE oc SET tag = 'z';
+----
+1
+
+query III
+SELECT id, owner, tag FROM oc;
+----
+1	alice	z
+
+# Moving a row out of the policy's reach is still refused, and the invisible row is untouched.
+statement error
+UPDATE oc SET owner = 'bob';
+----
+new row violates row-level security policy
+
+statement ok
+UPDATE oc SET tag = 'w', owner = 'alice';
+
+statement ok
+CALL disable_rls('oc');
+
+query III
+SELECT id, owner, tag FROM oc ORDER BY id;
+----
+1	alice	w
+2	bob	y
+
+# A primary key does not stand in the way. Assigning the whole row means the update has to go
+# through delete + insert, which is what an indexed column requires anyway.
+statement ok
+CREATE TABLE ock (id INTEGER PRIMARY KEY, owner VARCHAR, tag VARCHAR);
+
+statement ok
+INSERT INTO ock VALUES (1, 'alice', 'x'), (2, 'bob', 'y');
+
+statement ok
+CALL enable_rls('ock');
+
+statement ok
+CALL create_policy('own', 'ock', 'owner = rls_current_user()', with_check := 'owner = rls_current_user()');
+
+query I
+UPDATE ock SET tag = 'z';
+----
+1
+
+statement ok
+CALL disable_rls('ock');
+
+query III
+SELECT id, owner, tag FROM ock ORDER BY id;
+----
+1	alice	z
+2	bob	y
+
+# The columns are addressed the way a scan addresses them, which a generated column sitting before
+# the checked one would break if they were confused for stored positions.
+statement ok
+CREATE TABLE ocg (id INTEGER, up VARCHAR GENERATED ALWAYS AS (upper(tag)), owner VARCHAR, tag VARCHAR);
+
+statement ok
+INSERT INTO ocg (id, owner, tag) VALUES (1, 'alice', 'x'), (2, 'bob', 'y');
+
+statement ok
+CALL enable_rls('ocg');
+
+statement ok
+CALL create_policy('own', 'ocg', 'owner = rls_current_user()', with_check := 'owner = rls_current_user()');
+
+query I
+UPDATE ocg SET tag = 'z';
+----
+1
+
+statement ok
+CALL disable_rls('ocg');
+
+query IIII
+SELECT id, up, owner, tag FROM ocg ORDER BY id;
+----
+1	Z	alice	z
+2	Y	bob	y
