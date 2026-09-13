@@ -76,10 +76,27 @@ int main() {
 		alice.Query("SET VARIABLE app_user = 'alice'");
 		Check("a connection the check says no to is filtered", VisibleRows(alice) == 1);
 		auto refused = alice.Query("SET rls_bypass = true");
-		Check("SET rls_bypass is refused rather than ignored", refused->HasError());
+		Check("SET rls_bypass = true is refused rather than ignored", refused->HasError());
 		Check("and says why", refused->HasError() &&
 		                         refused->GetError().find("installed by the embedding application") != string::npos);
 		Check("so it cannot be used to bypass", VisibleRows(alice) == 1);
+	}
+
+	printf("\n-- a value left over from before it was installed can still be cleared\n");
+	{
+		Connection stale(db);
+		stale.Query("SET VARIABLE app_user = 'alice'");
+		// As if it had been set before the check was installed: the check decides, so the value is
+		// stale rather than dangerous - but it reads true on a connection that is being filtered,
+		// and something has to be able to correct that.
+		RLSSetBypassCheck(*db.instance, nullptr);
+		stale.Query("SET rls_bypass = true");
+		RLSSetBypassCheck(*db.instance, ServiceAccountsBypass);
+		Check("the check decides, not the leftover value", VisibleRows(stale) == 1);
+		Check("switching it off is allowed", !stale.Query("SET rls_bypass = false")->HasError());
+		Check("and so is resetting it", !stale.Query("RESET rls_bypass")->HasError());
+		Check("so it reads what it means",
+		      stale.Query("SELECT current_setting('rls_bypass')")->GetValue(0, 0).ToString() == "false");
 	}
 
 	printf("\n-- state SQL cannot reach is what decides\n");

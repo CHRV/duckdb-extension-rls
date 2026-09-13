@@ -159,10 +159,12 @@ this extension registers. There is nothing to register, no ordering between plug
 callback running inside a half-optimized plan. `RLSSetBypassCheck` has no SQL spelling, so a client
 that can only send queries can neither install a check nor remove one.
 
-An installed check **replaces** the setting rather than adding to it, and `SET rls_bypass` is
-refused from then on rather than silently ignored - a session that believes it switched enforcement
-off and did not is worse off than one that cannot switch it at all. A check that wants the setting
-to still count calls `RLSBypassFromSetting` itself. Passing `nullptr` puts the default back.
+An installed check **replaces** the setting rather than adding to it: `SET rls_bypass = true` is
+refused from then on rather than silently ignored - a session that believes it bypassed enforcement
+and did not is worse off than one that cannot ask at all. Switching it off and resetting it stay
+allowed, so a value left over from before the check was installed can always be cleared rather than
+reading `true` on a connection that is being filtered like any other. A check that wants the
+setting to still count calls `RLSBypassFromSetting` itself; `nullptr` puts the default back.
 
 Install it while the database is being set up, before connections start serving queries: the
 pointer is read on every query, and swapping it under a running one gives that query whichever

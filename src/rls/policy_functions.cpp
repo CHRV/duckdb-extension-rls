@@ -403,14 +403,19 @@ unique_ptr<Expression> MakeRLSCheckGuard(unique_ptr<Expression> predicate, const
 //===--------------------------------------------------------------------===//
 
 //! An embedder that installed its own check answers the bypass question itself, so this setting
-//! decides nothing any more. Refusing it is what keeps that legible: a session that believes it
-//! switched enforcement off and did not is worse off than one that cannot switch it at all. A
+//! decides nothing any more. Refusing to switch it on is what keeps that legible: a session that
+//! believes it bypassed enforcement and did not is worse off than one that cannot ask at all. A
 //! check that wants the setting to still count reads it, with RLSBypassFromSetting or otherwise.
-static void RLSBypassSettingCallback(ClientContext &context, SetScope, Value &) {
-	if (!RLSBypassCheckIsDefault(context)) {
+//!
+//! Switching it off and resetting it stay allowed, so that a value left behind from before the
+//! check was installed can always be cleared. Otherwise the setting would keep reading true on a
+//! connection that is being filtered like any other, with no way to correct it.
+static void RLSBypassSettingCallback(ClientContext &context, SetScope, Value &parameter) {
+	auto requested = !parameter.IsNull() && BooleanValue::Get(parameter);
+	if (requested && !RLSBypassCheckIsDefault(context)) {
 		throw PermissionException(
 		    "this database answers the bypass question with a check installed by the embedding application, so "
-		    "rls_bypass does not apply to it and cannot be changed from SQL");
+		    "rls_bypass does not apply to it and cannot be switched on from SQL");
 	}
 }
 
