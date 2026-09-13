@@ -24,6 +24,7 @@ string RLSQualifiedTableName(TableCatalogEntry &table);
 //! The result is wrapped in a projection that republishes the scan's original table index and
 //! output width, so the rest of the plan sees no difference.
 void ReplaceScanWithPolicySubplan(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan, LogicalGet &get,
-                                  const RLSTableState &state, RLSCommand command, TableCatalogEntry &table);
+                                  const RLSTableState &state, const vector<RLSCommand> &commands,
+                                  TableCatalogEntry &table);
 
 } // namespace duckdb

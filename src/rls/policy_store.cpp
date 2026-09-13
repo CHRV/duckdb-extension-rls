@@ -112,6 +112,14 @@ bool RLSPolicyStore::HasEnabledTable() const {
 	return enabled_tables > 0;
 }
 
+void RLSPolicyStore::Seal() {
+	sealed = true;
+}
+
+bool RLSPolicyStore::IsSealed() const {
+	return sealed;
+}
+
 bool RLSPolicyStore::TryGetState(const RLSTableKey &key, RLSTableState &result) {
 	lock_guard<mutex> guard(store_lock);
 	auto entry = tables.find(key);

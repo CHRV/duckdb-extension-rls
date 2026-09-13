@@ -110,10 +110,18 @@ public:
 	//! decide whether enforcement has anything to protect.
 	bool HasEnabledTable() const;
 
+	//! Closes the one-way latch behind RLSSeal. Beyond this point only a bound principal has any
+	//! capability. There is deliberately no way to open it again.
+	void Seal();
+	bool IsSealed() const;
+
 private:
 	mutex store_lock;
 	unordered_map<RLSTableKey, RLSTableState, RLSTableKeyHash> tables;
 	atomic<idx_t> enabled_tables {0};
+	//! Read on every management call and on every query that consults an identity, so it is an
+	//! atomic rather than something guarded by store_lock.
+	atomic<bool> sealed {false};
 };
 
 //! Resolves a user-supplied table reference to a canonical key, throwing if the table does not

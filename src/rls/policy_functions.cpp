@@ -10,13 +10,14 @@
 #include "duckdb/main/extension_util.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
-#include "rls/identity.hpp"
+#include "rls/principal.hpp"
 #include "rls/policy_store.hpp"
 #include "rls/policy_transaction.hpp"
 
 namespace duckdb {
 
 const char *const RLS_USER_SETTING = "rls_user";
+const char *const RLS_SEALED_SETTING = "rls_sealed";
 
 //===--------------------------------------------------------------------===//
 // Shared helpers
@@ -308,6 +309,10 @@ static unique_ptr<FunctionData> RLSTablesBind(ClientContext &, TableFunctionBind
 }
 
 static unique_ptr<GlobalTableFunctionState> RLSTablesInit(ClientContext &context, TableFunctionInitInput &) {
+	// Gated on the same capability as changing a policy: a policy expression names columns and
+	// spells out the tenancy rule, so a connection that may not write one has no business
+	// reading it either. PostgreSQL leaves pg_policies world-readable; sealed mode does not.
+	RLSRequireAdministrator(context, "inspect row-level security policies");
 	auto state = make_uniq<RLSListState>();
 	for (auto &entry : RLSTransactionState::Get(context).List(context)) {
 		state->rows.push_back({Value(entry.first.catalog), Value(entry.first.schema), Value(entry.first.table),
@@ -327,6 +332,10 @@ static unique_ptr<FunctionData> RLSPoliciesBind(ClientContext &, TableFunctionBi
 }
 
 static unique_ptr<GlobalTableFunctionState> RLSPoliciesInit(ClientContext &context, TableFunctionInitInput &) {
+	// Gated on the same capability as changing a policy: a policy expression names columns and
+	// spells out the tenancy rule, so a connection that may not write one has no business
+	// reading it either. PostgreSQL leaves pg_policies world-readable; sealed mode does not.
+	RLSRequireAdministrator(context, "inspect row-level security policies");
 	auto state = make_uniq<RLSListState>();
 	for (auto &entry : RLSTransactionState::Get(context).List(context)) {
 		for (auto &policy : entry.second.policies) {
@@ -407,15 +416,33 @@ static void RLSCurrentUserFunc(DataChunk &args, ExpressionState &state, Vector &
 	result.SetValue(0, Value(user));
 }
 
-//! An identity bound from C++ outranks the setting, so SET rls_user on such a connection would
-//! change nothing. Refusing it is what keeps that legible: a session that believes it switched
-//! identity and did not is worse off than one that cannot switch at all.
+//! A bound principal outranks the setting, and a sealed database ignores it outright, so in both
+//! cases SET rls_user would change nothing. Refusing it is what keeps that legible: a session that
+//! believes it switched identity and did not is worse off than one that cannot switch at all.
 static void RLSUserSettingCallback(ClientContext &context, SetScope, Value &) {
-	if (!RLSHasBoundIdentity(context)) {
+	if (RLSHasBoundPrincipal(context)) {
+		throw PermissionException("this connection runs as a principal bound by the embedding application, so "
+		                          "rls_user does not apply to it and cannot be changed from SQL");
+	}
+	if (RLSIsSealed(context)) {
+		throw PermissionException("row-level security is sealed, so identities come only from a principal bound by "
+		                          "the embedding application and rls_user is never consulted");
+	}
+}
+
+//! Closing the latch is allowed from SQL because it only ever moves towards enforcement, and
+//! because it is the one part of the seam a host that cannot call into C++ - a Python or Node
+//! embedder - can still reach. Opening it is not allowed from anywhere.
+static void RLSSealedSettingCallback(ClientContext &context, SetScope, Value &parameter) {
+	auto requested = !parameter.IsNull() && BooleanValue::Get(parameter);
+	if (requested) {
+		RLSSeal(DatabaseInstance::GetDatabase(context));
 		return;
 	}
-	throw PermissionException("this connection runs as an identity bound by the embedding application, so rls_user "
-	                          "does not apply to it and cannot be changed from SQL");
+	if (RLSIsSealed(context)) {
+		throw PermissionException("row-level security has been sealed; that cannot be undone for the lifetime of "
+		                          "this database");
+	}
 }
 
 //===--------------------------------------------------------------------===//
@@ -429,6 +456,12 @@ void RegisterRLSFunctions(DatabaseInstance &instance) {
 	                          "policy expressions. Only consulted on a connection that has no identity bound "
 	                          "through RLSBindIdentity",
 	                          LogicalType::VARCHAR, Value(), RLSUserSettingCallback);
+
+	config.AddExtensionOption(RLS_SEALED_SETTING,
+	                          "Whether row-level security is sealed: once true, only a principal bound through "
+	                          "RLSBindPrincipal has an identity, may administer policies, or may bypass them. "
+	                          "One-way - it cannot be set back to false",
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(false), RLSSealedSettingCallback);
 
 	TableFunctionSet enable_set("enable_rls");
 	enable_set.AddFunction(TableFunction({LogicalType::VARCHAR}, EnableRLSFunc, RLSTableBind, RLSActionInit));

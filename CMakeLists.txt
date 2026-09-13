@@ -13,7 +13,7 @@ set(EXTENSION_SOURCES
     src/rls_extension.cpp
     src/rls/rls_optimizer.cpp
     src/rls/policy_functions.cpp
-    src/rls/identity.cpp
+    src/rls/principal.cpp
     src/rls/policy_store.cpp
     src/rls/policy_transaction.cpp
     src/rls/write_check.cpp

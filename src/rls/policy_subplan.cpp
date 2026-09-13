@@ -14,7 +14,7 @@ namespace duckdb {
 //! Renders the policy predicate as SQL text, following the same shape as the expression path:
 //! permissive policies OR-ed, restrictive ones AND-ed on top, and a constant FALSE when nothing
 //! grants access to the command.
-static string RenderPredicate(const RLSTableState &state, RLSCommand command) {
+static string RenderCommandPredicate(const RLSTableState &state, RLSCommand command) {
 	string permissive;
 	string restrictive;
 	bool has_permissive = false;
@@ -34,6 +34,19 @@ static string RenderPredicate(const RLSTableState &state, RLSCommand command) {
 	auto predicate = has_permissive ? "(" + permissive + ")" : string("false");
 	if (!restrictive.empty()) {
 		predicate += " AND (" + restrictive + ")";
+	}
+	return predicate;
+}
+
+//! Each command's policies are combined on their own and the results AND-ed, matching the
+//! expression path: a permissive UPDATE policy must not widen what the SELECT policies allow.
+static string RenderPredicate(const RLSTableState &state, const vector<RLSCommand> &commands) {
+	string predicate;
+	for (auto command : commands) {
+		if (!predicate.empty()) {
+			predicate += " AND ";
+		}
+		predicate += "(" + RenderCommandPredicate(state, command) + ")";
 	}
 	return predicate;
 }
@@ -70,11 +83,12 @@ string RLSQualifiedTableName(TableCatalogEntry &table) {
 }
 
 void ReplaceScanWithPolicySubplan(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan, LogicalGet &get,
-                                  const RLSTableState &state, RLSCommand command, TableCatalogEntry &table) {
+                                  const RLSTableState &state, const vector<RLSCommand> &commands,
+                                  TableCatalogEntry &table) {
 	auto original_table_index = get.table_index;
 	auto output_size = get.GetColumnIds().size();
 	auto sql = "SELECT " + RenderSelectList(get) + " FROM " + RLSQualifiedTableName(table) + " WHERE " +
-	           RenderPredicate(state, command);
+	           RenderPredicate(state, commands);
 
 	Parser parser(input.context.GetParserOptions());
 	parser.ParseQuery(sql);

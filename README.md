@@ -80,46 +80,95 @@ Named parameters of `create_policy`:
 - `with_check` - the expression new rows must satisfy on INSERT and UPDATE. When omitted, the
   `using_expr` is used, so a policy cannot write a row it would then hide.
 
-### Identity
+### Identity and capabilities
 
-**This extension does not authenticate.** It enforces policies against an identity someone else
-established. There are two ways that identity reaches it, and they differ in exactly one respect:
-whether a client that can only send SQL is able to choose it.
-
-**Bound from the embedder**, through a C++ entry point with no SQL spelling:
+**This extension authenticates nothing and grants nothing.** It enforces policies against a
+*principal* someone else decided on. A principal is three fields and that is the whole of the
+authority surface:
 
 ```cpp
-#include "rls/identity.hpp"
+struct RLSPrincipal {
+    string identity;        // what rls_current_user() returns
+    bool may_administer;    // may change and inspect policies
+    bool may_bypass;        // reads and writes unfiltered, with no WITH CHECK
+};
+```
 
-void MyExtension::OnConnectionOpened(ClientContext &context) {
-    RLSBindIdentity(context, subject);   // whoever calls this has already decided
+Everything else the extension does - which filter goes on which scan, how permissive and
+restrictive policies combine, what a `WITH CHECK` is evaluated against - is mechanism, and is
+deliberately not pluggable: it is the thing being guaranteed.
+
+#### Binding one
+
+From C++, with no SQL spelling. That is the guarantee: a client that can only send SQL cannot
+choose its own identity or capabilities.
+
+```cpp
+#include "rls/principal.hpp"
+
+void MyAuthExtension::OnConnectionOpened(ClientContext &context) {
+    RLSBindPrincipal(context, RLSPrincipal {subject, false, false});
 }
 ```
 
-The identity lives in the connection's `registered_state`, which no query can reach - it cannot be
-read back, changed, or cleared from SQL, and `SET rls_user` on such a connection is refused rather
-than silently ignored. `RLSClearIdentity` releases it, so a pooled connection does not carry one
-session's identity into the next. Nothing here verifies anything: the extension holds no
-credentials, no tokens and no verification logic, and an extension that does authentication can be
-written against this seam without this one learning what a credential is.
+The principal lives in the connection's `registered_state`, which no query can reach - it cannot be
+read back, raised, lowered or cleared from SQL. `RLSClearPrincipal` releases it, so a pooled
+connection does not carry one session's capabilities into the next.
 
-**From the `rls_user` setting**, consulted only when nothing was bound:
+Note the shape: an extension doing authentication **calls** this, it does not implement an
+interface this extension registers. There is nothing to register, no ordering between plugins, and
+no callback running inside a half-optimized plan.
+
+#### The two modes
+
+| | unsealed (default) | sealed |
+| --- | --- | --- |
+| Connection with no principal | identity from `rls_user`, **may administer**, no bypass | no identity, no administration, no bypass |
+| Connection with a principal | the principal decides all three | the principal decides all three |
+
+Unsealed is plain DuckDB: a session declares its own policies, exactly as it always could. It is
+what the test suite and the CLI run in. Sealing is one decision:
+
+```cpp
+RLSSeal(*db.instance);       // or, from SQL: SET GLOBAL rls_sealed = true
+```
+
+It is **one-way**. A latch that only closes needs no reasoning about ordering or windows, and the
+direction it moves in is the safe one. Closing it from SQL is allowed because it only ever moves
+towards enforcement, and because it is the one part of the seam a host that cannot call into C++
+can reach; opening it is allowed from nowhere.
+
+Bypass is never granted by default in either mode - it is something an embedder asks for by name.
+It is also all-or-nothing rather than per-table: a per-table bypass is already expressible as a
+policy (`rls_current_user() = 'reporting' OR ...`), and making it a capability would be the first
+half of a grant system.
+
+#### The `rls_user` setting
+
+Consulted only on an unsealed database with no principal bound:
 
 ```sql
 SET rls_user = 'alice';
 ```
 
-A bare `SET` is session-scoped, so connections do not see each other's identity. `SET GLOBAL
-rls_user = ...` would apply to every connection - use it only for a single-user process. The host
-application can also set it at connection time through the usual DuckDB config mechanism.
+A bare `SET` is session-scoped. `SET GLOBAL rls_user = ...` applies to every connection - use it
+only for a single-user process. Once a principal is bound, or once the database is sealed, `SET
+rls_user` is refused rather than silently ignored.
 
 Either way, with no identity configured `rls_current_user()` is `NULL`, so a policy comparing
 against it matches nothing.
 
-The boundary the binding draws is between **code running in the process** and **SQL arriving over
-the wire**, not between privileged and unprivileged callers: any extension loaded into the same
-process can call `RLSBindIdentity`. For an embedded database that is the boundary that matters, but
-it is the one being claimed, and no more.
+#### What the boundary actually is
+
+**Code running in the process** against **SQL arriving over the wire** - not privileged against
+unprivileged callers. Any extension loaded into the same process can call `RLSBindPrincipal`, just
+as it could reach the policy store directly. For an embedded database that is the boundary that
+matters, but it is the one being claimed and no more.
+
+One consequence worth stating: a host that cannot call into C++ - a Python or Node embedder -
+cannot bind a principal, so under `sealed` every one of its connections is powerless. That is not a
+gap but the design working: the only place a secret escapes SQL is inside the process. Such a host
+either loads a small C++ extension that binds the principal, or stays unsealed.
 
 ## Semantics
 
@@ -129,8 +178,12 @@ The predicate applied to a scan is
 (permissive_1 OR permissive_2 OR ...) AND restrictive_1 AND restrictive_2 AND ...
 ```
 
-restricted to the policies whose `command` matches the statement. The same combination is applied
-to `WITH CHECK` when a row is written: an `INSERT` or `UPDATE` producing a row that does not satisfy
+restricted to the policies whose `command` matches the statement. An `UPDATE` or `DELETE` reads the
+rows it is about to change, so its target scan is governed by the `SELECT` policies as well as by
+the policies for the command itself - a row the `SELECT` policies hide cannot be updated, deleted
+or handed back through `RETURNING`. Each command's policies are combined on their own and the
+results AND-ed, so a permissive `UPDATE` policy cannot widen what `SELECT` allows. The same
+combination is applied to `WITH CHECK` when a row is written: an `INSERT` or `UPDATE` producing a row that does not satisfy
 it fails with `new row violates row-level security policy for table "..."`, and nothing is written.
 
 It is **deny by default**:
@@ -167,7 +220,8 @@ transaction: a transaction sees its own policy changes immediately, `COMMIT` pub
 | `expressions.test` | What a policy expression may contain |
 | `subqueries.test` | Subqueries in USING, including correlated and nested RLS |
 | `enforcement.test` | RETURNING, ON CONFLICT, per-scan commands, optimizer settings, PREPARE |
-| `identity.test` | The identity fallback, and that SQL has no way to bind or read an identity |
+| `principal.test` | The `rls_user` fallback, sealing, and that SQL cannot bind or forge a principal |
+| `write_visibility.test` | A row the `SELECT` policies hide cannot be updated, deleted or returned |
 
 The filter is keyed off the bound catalog entry rather than the scan function name, so index scans
 and scans into attached databases are covered as well.
@@ -251,27 +305,49 @@ subquery are refused when the policy is declared - as they are in PostgreSQL.
 
 ## Known gaps
 
-- **No roles.** There is a single identity (`rls_user`), no `TO role` clause and no role hierarchy.
-- **No `DROP POLICY` statement**, for the reason given above. `drop_policy()` does the same thing.
-- **Policies are not persisted.** They live in memory for the lifetime of the database instance and
-  have to be re-declared when it is reopened.
+- **No roles.** There is a single identity per connection, no `TO role` clause and no role
+  hierarchy. `may_bypass` is the nearest thing to PostgreSQL's `BYPASSRLS`, and there is no
+  equivalent of `FORCE ROW LEVEL SECURITY` - both of those rest on object ownership, which DuckDB
+  does not have.
 - **Nothing here authenticates.** RLS is enforcement of a decision the embedding application has
-  already made. On a connection with no bound identity, any session can `SET rls_user` to any
-  value; binding one through `RLSBindIdentity` is what closes that, and it is the embedder's job to
-  decide what the identity is.
-- **The binding path has no SQL test coverage**, by construction - a spelling `identity.test` could
-  reach would be a way for a query to forge an identity. `identity.test` covers the fallback and
-  the absence of a SQL surface; the binding itself needs a C++ test, which the build currently
-  disables (`ENABLE_UNITTEST_CPP_TESTS=FALSE` in the CI-tools makefile).
+  already made; see *Identity and capabilities* for what that decision is and how it arrives.
+- **No `ALTER POLICY`, and no `DROP POLICY` statement.** `drop_policy()` and a re-`create_policy()`
+  do the same things.
+- **Policies are not persisted.** They live in memory for the lifetime of the database instance and
+  have to be re-declared when it is reopened. In PostgreSQL a policy is a catalog object.
 - **Dropping a table does not drop its policies.** A table recreated under the same name comes back
   protected; release the name with `drop_policy`. This errs towards denying rows.
+- **`TRUNCATE` behaves as a filtered `DELETE`**, removing only the rows the current identity can
+  see. PostgreSQL does not subject `TRUNCATE` to row security at all - it requires the table
+  owner's privilege and empties the table. The difference is in the restrictive direction, but it
+  is a difference.
+- **`SELECT` policies are applied to an `UPDATE` or `DELETE` target unconditionally**, where
+  PostgreSQL adds them only when the statement has a `WHERE` clause or a `RETURNING` list. That
+  distinction is not legible from the plan an optimizer extension is handed. So an
+  `UPDATE t SET c = 1` with no `WHERE` reaches only the rows the `SELECT` policies admit. Again
+  restrictive rather than permissive.
 - **A prepared statement is re-planned on every execution while any table is protected.** Policy
   changes are invisible to the catalog version DuckDB watches to decide on a rebind, and a
   statement prepared before a policy existed holds a plan with no filter in it. Asking for the
-  rebind is what closes that, at the cost of the plan caching `PREPARE` would otherwise buy.
+  rebind is what closes that, at the cost of the plan caching `PREPARE` would otherwise buy. A
+  connection that may bypass pays neither the rebind nor the enforcement.
+- **A data-modifying operator this build does not know is refused, not enforced.** DuckDB reserves
+  `LogicalOperatorType` `[100, 124]` for data modification and this build handles `INSERT`,
+  `DELETE` and `UPDATE`. Anything else landing there in a later DuckDB - `MERGE INTO` is the one on
+  its way - writes rows through a path with no `WITH CHECK` behind it, so the query fails rather
+  than running unchecked. There is no way to exercise this on DuckDB v1.3.2, which has no such
+  operator; it is a tripwire for the version that does.
 
 ## Running the tests
 
 ```sh
-make test
+make test             # the sqllogictest suite
+make test_principal   # the C++ seam
 ```
+
+`make test_principal` builds `test/cpp/principal_test.cpp` against the release library and runs it.
+It exists because `RLSBindPrincipal` has no SQL spelling - that is the point of it - so
+sqllogictest cannot reach the seam. It covers the three capabilities independently, that releasing
+a principal releases them, and that an empty identity is refused. It is a standalone program rather
+than a case in the unittest binary because the extension CI-tools build passes
+`ENABLE_UNITTEST_CPP_TESTS=FALSE`.

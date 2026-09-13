@@ -1,0 +1,99 @@
+# name: test/sql/write_visibility.test
+# description: A row the SELECT policies hide cannot be updated, deleted or returned
+# group: [rls]
+
+require rls
+
+# An UPDATE or DELETE reads the rows it is about to change, so its target scan is governed by the
+# SELECT policies as well as by the policies for the command itself. Without that, a permissive
+# UPDATE policy hands back through RETURNING exactly the rows the SELECT policies exist to hide.
+
+statement ok
+CREATE TABLE t (id INTEGER, owner VARCHAR, v INTEGER);
+
+statement ok
+INSERT INTO t VALUES (1, 'alice', 10), (2, 'bob', 20);
+
+statement ok
+CALL enable_rls('t');
+
+statement ok
+CALL create_policy('sel', 't', 'owner = rls_current_user()', command := 'SELECT');
+
+statement ok
+CALL create_policy('upd', 't', 'true', command := 'UPDATE');
+
+statement ok
+CALL create_policy('del', 't', 'true', command := 'DELETE');
+
+statement ok
+SET rls_user = 'alice';
+
+# The UPDATE policy alone would allow this row; the SELECT policies do not.
+query II
+UPDATE t SET v = 77 WHERE id = 2 RETURNING id, v;
+----
+
+# ... and nothing was written.
+statement ok
+CALL create_policy('read_all', 't', 'true', command := 'SELECT');
+
+query II
+SELECT id, v FROM t ORDER BY id;
+----
+1	10
+2	20
+
+statement ok
+CALL drop_policy('read_all', 't');
+
+# The same for DELETE.
+query I
+DELETE FROM t WHERE id = 2 RETURNING id;
+----
+
+# Alice's own row is reachable, so the added SELECT check is not simply denying everything.
+query II
+UPDATE t SET v = 11 WHERE id = 1 RETURNING id, v;
+----
+1	11
+
+query I
+DELETE FROM t WHERE id = 1 RETURNING id;
+----
+1
+
+# Bob's row survived both statements.
+statement ok
+SET rls_user = 'bob';
+
+query II
+SELECT id, v FROM t ORDER BY id;
+----
+2	20
+
+# A policy carrying a subquery takes the sub-plan route rather than the injected-expression one,
+# and has to combine the two commands the same way.
+statement ok
+CREATE TABLE members (who VARCHAR);
+
+statement ok
+INSERT INTO members VALUES ('alice');
+
+statement ok
+CALL drop_policy('sel', 't');
+
+statement ok
+CALL create_policy('sel_sub', 't', 'EXISTS (SELECT 1 FROM members m WHERE m.who = t.owner AND m.who = rls_current_user())', command := 'SELECT')
+
+# Bob is not a member, so the UPDATE policy's `true` must not let him through.
+query II
+UPDATE t SET v = 99 WHERE id = 2 RETURNING id, v;
+----
+
+statement ok
+SET rls_user = 'alice';
+
+query II
+SELECT id, v FROM t ORDER BY id;
+----

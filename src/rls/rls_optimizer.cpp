@@ -11,12 +11,14 @@
 #include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_delete.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/unordered_set.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_update.hpp"
 #include "rls/policy_store.hpp"
 #include "rls/policy_subplan.hpp"
 #include "rls/policy_transaction.hpp"
+#include "rls/principal.hpp"
 #include "rls/write_check.hpp"
 
 namespace duckdb {
@@ -75,13 +77,13 @@ static unique_ptr<Expression> CombineWith(unique_ptr<Expression> left, unique_pt
 	return make_uniq<BoundConjunctionExpression>(conjunction, std::move(left), std::move(right));
 }
 
-//! Builds the RLS predicate for a scan following PostgreSQL semantics:
+//! Builds the predicate for one command following PostgreSQL semantics:
 //!     (permissive_1 OR permissive_2 OR ...) AND restrictive_1 AND restrictive_2 AND ...
 //! Returns a constant FALSE when no permissive policy applies to the command, so that enabling RLS
 //! without granting anything denies every row instead of letting them all through.
-static unique_ptr<Expression> BuildRLSPredicate(ClientContext &context, const RLSTableState &state,
-                                                RLSCommand command, LogicalGet &get, TableCatalogEntry &table,
-                                                const string &table_alias, idx_t scan_table_index) {
+static unique_ptr<Expression> BuildCommandPredicate(ClientContext &context, const RLSTableState &state,
+                                                    RLSCommand command, LogicalGet &get, TableCatalogEntry &table,
+                                                    const string &table_alias, idx_t scan_table_index) {
 	unique_ptr<Expression> permissive;
 	unique_ptr<Expression> restrictive;
 	bool has_permissive = false;
@@ -112,6 +114,22 @@ static unique_ptr<Expression> BuildRLSPredicate(ClientContext &context, const RL
 	return CombineWith(std::move(permissive), std::move(restrictive), ExpressionType::CONJUNCTION_AND);
 }
 
+//! A scan can be governed by more than one command's policies at once: the rows an UPDATE or
+//! DELETE touches are also rows it reads. Each command's policies are combined on their own and
+//! the results AND-ed, so that a permissive UPDATE policy cannot widen what SELECT allows - which
+//! is exactly what merging the two policy lists into one OR would have done.
+static unique_ptr<Expression> BuildRLSPredicate(ClientContext &context, const RLSTableState &state,
+                                                const vector<RLSCommand> &commands, LogicalGet &get,
+                                                TableCatalogEntry &table, const string &table_alias,
+                                                idx_t scan_table_index) {
+	unique_ptr<Expression> predicate;
+	for (auto command : commands) {
+		auto part = BuildCommandPredicate(context, state, command, get, table, table_alias, scan_table_index);
+		predicate = CombineWith(std::move(predicate), std::move(part), ExpressionType::CONJUNCTION_AND);
+	}
+	return predicate;
+}
+
 //===--------------------------------------------------------------------===//
 // Rewriting the plan
 //===--------------------------------------------------------------------===//
@@ -120,14 +138,15 @@ static unique_ptr<Expression> BuildRLSPredicate(ClientContext &context, const RL
 //! pulled in for the predicate cannot collide with anything, and the projection republishes the
 //! original table index and output width so that RLS stays invisible to the rest of the plan.
 static void WrapGetWithRLSFilter(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan, LogicalGet &get,
-                                 const RLSTableState &state, RLSCommand command, TableCatalogEntry &table) {
+                                 const RLSTableState &state, const vector<RLSCommand> &commands,
+                                 TableCatalogEntry &table) {
 	idx_t original_table_index = get.table_index;
 	idx_t original_output_size = get.GetColumnIds().size();
 
 	idx_t scan_table_index = input.optimizer.binder.GenerateTableIndex();
 	get.table_index = scan_table_index;
 
-	auto predicate = BuildRLSPredicate(input.context, state, command, get, table, table.name, scan_table_index);
+	auto predicate = BuildRLSPredicate(input.context, state, commands, get, table, table.name, scan_table_index);
 
 	auto filter = make_uniq<LogicalFilter>(std::move(predicate));
 	filter->children.emplace_back(std::move(plan));
@@ -149,10 +168,15 @@ static void WrapGetWithRLSFilter(OptimizerExtensionInput &input, unique_ptr<Logi
 
 //! A policy whose USING expression holds a subquery cannot be applied by injecting an expression,
 //! so the whole scan is handed back to the binder instead.
-static bool NeedsSubplan(const RLSTableState &state, RLSCommand command) {
+static bool NeedsSubplan(const RLSTableState &state, const vector<RLSCommand> &commands) {
 	for (auto &policy : state.policies) {
-		if (policy.AppliesTo(command) && policy.has_subquery) {
-			return true;
+		if (!policy.has_subquery) {
+			continue;
+		}
+		for (auto command : commands) {
+			if (policy.AppliesTo(command)) {
+				return true;
+			}
 		}
 	}
 	return false;
@@ -182,18 +206,50 @@ bool ScanFeedsWrite(const LogicalGet &get) {
 
 //! PostgreSQL picks the policies for a scan by what the statement does to that table: the target of
 //! an UPDATE or DELETE is governed by the policies for that command, and every table the statement
-//! only reads is governed by its SELECT policies.
-static RLSCommand CommandForScan(const RLSPlanState &rls_state, const RLSTableKey &key, const LogicalGet &get) {
+//! only reads is governed by its SELECT policies. An UPDATE or DELETE does both - it reads the rows
+//! it is about to change - so its target scan is governed by both, as in PostgreSQL, where a row
+//! the SELECT policies hide cannot be updated, deleted, or handed back through RETURNING.
+//!
+//! One deliberate difference: PostgreSQL adds the SELECT policies only when the statement actually
+//! reads, which it decides from the presence of a WHERE clause or a RETURNING list. That is not
+//! legible from the plan an optimizer extension is handed, so they are always added. An
+//! `UPDATE t SET c = 1` with no WHERE therefore reaches only the rows the SELECT policies admit,
+//! where PostgreSQL would reach every row the UPDATE policies admit. The difference is in the
+//! restrictive direction, which is the one this extension errs in everywhere else.
+static vector<RLSCommand> CommandsForScan(const RLSPlanState &rls_state, const RLSTableKey &key,
+                                          const LogicalGet &get) {
 	if (rls_state.has_write_target && key == rls_state.write_target && ScanFeedsWrite(get)) {
-		return rls_state.write_command;
+		return {rls_state.write_command, RLSCommand::SELECT};
 	}
-	return RLSCommand::SELECT;
+	return {RLSCommand::SELECT};
+}
+
+//! LogicalOperatorType reserves [100, 124] for data modification; this build knows INSERT, DELETE
+//! and UPDATE in that range. An operator that lands there in some later DuckDB - MERGE INTO is the
+//! one on its way - writes rows through a path with no WITH CHECK behind it, and would otherwise
+//! fall into the generic descent below: read filters applied to its scans, nothing at all applied
+//! to what it writes. Failing the query is the only safe default, and it converts a silent hole
+//! into an error the first time such a statement is run.
+static bool IsUnhandledWriteOperator(LogicalOperatorType type) {
+	auto value = static_cast<uint8_t>(type);
+	if (value < 100 || value > 124) {
+		return false;
+	}
+	return type != LogicalOperatorType::LOGICAL_INSERT && type != LogicalOperatorType::LOGICAL_DELETE &&
+	       type != LogicalOperatorType::LOGICAL_UPDATE;
 }
 
 static void ApplyRLSToQueryPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan,
                                 RLSPlanState &rls_state) {
 	if (!plan) {
 		return;
+	}
+
+	if (IsUnhandledWriteOperator(plan->type)) {
+		throw NotImplementedException(
+		    "row-level security cannot be enforced on %s: this statement modifies rows through a path this "
+		    "extension does not know how to check. Disable row-level security on the tables involved to run it.",
+		    EnumUtil::ToString(plan->type));
 	}
 
 	// The command a plan performs is not readable off its root: a RETURNING clause leaves a
@@ -230,9 +286,9 @@ static void ApplyRLSToQueryPlan(OptimizerExtensionInput &input, unique_ptr<Logic
 			RLSTableState state;
 			if (rls_state.expanding.count(key) == 0 &&
 			    RLSTransactionState::Get(input.context).TryGetEnabledState(input.context, key, state)) {
-				auto command = CommandForScan(rls_state, key, get);
-				if (NeedsSubplan(state, command)) {
-					ReplaceScanWithPolicySubplan(input, plan, get, state, command, *table);
+				auto commands = CommandsForScan(rls_state, key, get);
+				if (NeedsSubplan(state, commands)) {
+					ReplaceScanWithPolicySubplan(input, plan, get, state, commands, *table);
 					// The sub-plan scans this table itself; filtering that scan would recurse
 					// forever. Other protected tables the policy reads do get their own policies
 					// applied, so descend with this one held back.
@@ -243,7 +299,7 @@ static void ApplyRLSToQueryPlan(OptimizerExtensionInput &input, unique_ptr<Logic
 					rls_state.expanding.erase(key);
 					return;
 				}
-				WrapGetWithRLSFilter(input, plan, get, state, command, *table);
+				WrapGetWithRLSFilter(input, plan, get, state, commands, *table);
 				// plan now points at the projection just built; its child is the scan we already
 				// handled, so there is nothing left to descend into here.
 				return;
@@ -273,6 +329,12 @@ static bool IsMaintenancePlan(const LogicalOperator &plan) {
 
 static void RLSOptimizerEntryPoint(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	if (!plan || IsMaintenancePlan(*plan)) {
+		return;
+	}
+	// A single early return, ahead of both the write checks and the read filters, so that bypassing
+	// is all or nothing: either the whole pass runs or the plan is left exactly as DuckDB built it.
+	// There is no partial state for a half-applied bypass to leave behind.
+	if (RLSMayBypass(input.context)) {
 		return;
 	}
 	// No try/catch here on purpose: swallowing an error would turn a broken policy into an
