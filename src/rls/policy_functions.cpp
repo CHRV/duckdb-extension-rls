@@ -10,6 +10,7 @@
 #include "duckdb/main/extension_util.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
+#include "rls/identity.hpp"
 #include "rls/policy_store.hpp"
 #include "rls/policy_transaction.hpp"
 
@@ -394,20 +395,27 @@ unique_ptr<Expression> MakeRLSCheckGuard(unique_ptr<Expression> predicate, const
 //===--------------------------------------------------------------------===//
 
 static void RLSCurrentUserFunc(DataChunk &args, ExpressionState &state, Vector &result) {
-	Value setting;
 	auto &context = state.GetContext();
 	string user;
-	if (context.TryGetCurrentSetting(RLS_USER_SETTING, setting) && !setting.IsNull()) {
-		user = setting.ToString();
-	}
 	result.SetVectorType(VectorType::CONSTANT_VECTOR);
-	if (user.empty()) {
+	if (!RLSTryGetCurrentIdentity(context, user)) {
 		// No identity configured: leave it NULL so that `col = rls_current_user()` filters
 		// everything out instead of matching rows.
 		ConstantVector::SetNull(result, true);
 		return;
 	}
 	result.SetValue(0, Value(user));
+}
+
+//! An identity bound from C++ outranks the setting, so SET rls_user on such a connection would
+//! change nothing. Refusing it is what keeps that legible: a session that believes it switched
+//! identity and did not is worse off than one that cannot switch at all.
+static void RLSUserSettingCallback(ClientContext &context, SetScope, Value &) {
+	if (!RLSHasBoundIdentity(context)) {
+		return;
+	}
+	throw PermissionException("this connection runs as an identity bound by the embedding application, so rls_user "
+	                          "does not apply to it and cannot be changed from SQL");
 }
 
 //===--------------------------------------------------------------------===//
@@ -418,8 +426,9 @@ void RegisterRLSFunctions(DatabaseInstance &instance) {
 	auto &config = DBConfig::GetConfig(instance);
 	config.AddExtensionOption(RLS_USER_SETTING,
 	                          "Identity of the current user, returned by rls_current_user() and usable in RLS "
-	                          "policy expressions",
-	                          LogicalType::VARCHAR, Value());
+	                          "policy expressions. Only consulted on a connection that has no identity bound "
+	                          "through RLSBindIdentity",
+	                          LogicalType::VARCHAR, Value(), RLSUserSettingCallback);
 
 	TableFunctionSet enable_set("enable_rls");
 	enable_set.AddFunction(TableFunction({LogicalType::VARCHAR}, EnableRLSFunc, RLSTableBind, RLSActionInit));

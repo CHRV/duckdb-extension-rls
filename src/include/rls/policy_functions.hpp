@@ -7,7 +7,8 @@
 namespace duckdb {
 
 //! Name of the session setting holding the current RLS identity, readable from a policy through
-//! rls_current_user().
+//! rls_current_user(). It is the fallback source: a connection with an identity bound through
+//! RLSBindIdentity ignores it, and refuses SET rls_user rather than pretending to honour it.
 extern const char *const RLS_USER_SETTING;
 
 //! Builds the guard expression wrapped around the source of a write: it returns true for every

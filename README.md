@@ -82,7 +82,28 @@ Named parameters of `create_policy`:
 
 ### Identity
 
-The current identity comes from the `rls_user` session setting and is read by `rls_current_user()`:
+**This extension does not authenticate.** It enforces policies against an identity someone else
+established. There are two ways that identity reaches it, and they differ in exactly one respect:
+whether a client that can only send SQL is able to choose it.
+
+**Bound from the embedder**, through a C++ entry point with no SQL spelling:
+
+```cpp
+#include "rls/identity.hpp"
+
+void MyExtension::OnConnectionOpened(ClientContext &context) {
+    RLSBindIdentity(context, subject);   // whoever calls this has already decided
+}
+```
+
+The identity lives in the connection's `registered_state`, which no query can reach - it cannot be
+read back, changed, or cleared from SQL, and `SET rls_user` on such a connection is refused rather
+than silently ignored. `RLSClearIdentity` releases it, so a pooled connection does not carry one
+session's identity into the next. Nothing here verifies anything: the extension holds no
+credentials, no tokens and no verification logic, and an extension that does authentication can be
+written against this seam without this one learning what a credential is.
+
+**From the `rls_user` setting**, consulted only when nothing was bound:
 
 ```sql
 SET rls_user = 'alice';
@@ -92,8 +113,13 @@ A bare `SET` is session-scoped, so connections do not see each other's identity.
 rls_user = ...` would apply to every connection - use it only for a single-user process. The host
 application can also set it at connection time through the usual DuckDB config mechanism.
 
-With no identity configured, `rls_current_user()` is `NULL`, so a policy comparing against it
-matches nothing.
+Either way, with no identity configured `rls_current_user()` is `NULL`, so a policy comparing
+against it matches nothing.
+
+The boundary the binding draws is between **code running in the process** and **SQL arriving over
+the wire**, not between privileged and unprivileged callers: any extension loaded into the same
+process can call `RLSBindIdentity`. For an embedded database that is the boundary that matters, but
+it is the one being claimed, and no more.
 
 ## Semantics
 
@@ -141,6 +167,7 @@ transaction: a transaction sees its own policy changes immediately, `COMMIT` pub
 | `expressions.test` | What a policy expression may contain |
 | `subqueries.test` | Subqueries in USING, including correlated and nested RLS |
 | `enforcement.test` | RETURNING, ON CONFLICT, per-scan commands, optimizer settings, PREPARE |
+| `identity.test` | The identity fallback, and that SQL has no way to bind or read an identity |
 
 The filter is keyed off the bound catalog entry rather than the scan function name, so index scans
 and scans into attached databases are covered as well.
@@ -228,8 +255,14 @@ subquery are refused when the policy is declared - as they are in PostgreSQL.
 - **No `DROP POLICY` statement**, for the reason given above. `drop_policy()` does the same thing.
 - **Policies are not persisted.** They live in memory for the lifetime of the database instance and
   have to be re-declared when it is reopened.
-- **`rls_user` is not authenticated.** Any session can `SET rls_user` to any value. RLS here is
-  enforcement of a decision the embedding application has already made, not authentication.
+- **Nothing here authenticates.** RLS is enforcement of a decision the embedding application has
+  already made. On a connection with no bound identity, any session can `SET rls_user` to any
+  value; binding one through `RLSBindIdentity` is what closes that, and it is the embedder's job to
+  decide what the identity is.
+- **The binding path has no SQL test coverage**, by construction - a spelling `identity.test` could
+  reach would be a way for a query to forge an identity. `identity.test` covers the fallback and
+  the absence of a SQL surface; the binding itself needs a C++ test, which the build currently
+  disables (`ENABLE_UNITTEST_CPP_TESTS=FALSE` in the CI-tools makefile).
 - **Dropping a table does not drop its policies.** A table recreated under the same name comes back
   protected; release the name with `drop_policy`. This errs towards denying rows.
 - **A prepared statement is re-planned on every execution while any table is protected.** Policy

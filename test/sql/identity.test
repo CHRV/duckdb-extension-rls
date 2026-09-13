@@ -1,0 +1,88 @@
+# name: test/sql/identity.test
+# description: The identity seam: what SQL can and cannot reach
+# group: [rls]
+
+require rls
+
+# The binding path itself is deliberately unreachable from here. RLSBindIdentity is a C++ entry
+# point with no SQL spelling, which is the whole of its guarantee, so what a .test file can cover
+# is the other half: that an unbound connection still behaves exactly as it did before the seam
+# existed, and that nothing in SQL creates, reads back, or forges a binding.
+
+statement ok
+CREATE TABLE docs (id INTEGER, owner VARCHAR, title VARCHAR);
+
+statement ok
+INSERT INTO docs VALUES (1, 'alice', 'a1'), (2, 'bob', 'b1'), (3, 'alice', 'a2');
+
+statement ok
+CALL enable_rls('docs');
+
+statement ok
+CALL create_policy('own_rows', 'docs', 'owner = rls_current_user()');
+
+# Nothing bound and nothing set: the fallback finds no identity and the policy denies every row.
+query I
+SELECT rls_current_user();
+----
+NULL
+
+query I
+SELECT count(*) FROM docs;
+----
+0
+
+# Nothing bound, so the setting is consulted and rls_user remains settable.
+statement ok
+SET rls_user = 'alice';
+
+query I
+SELECT rls_current_user();
+----
+alice
+
+query I
+SELECT title FROM docs ORDER BY title;
+----
+a1
+a2
+
+# An empty setting is not an identity. Were it treated as one, a policy comparing against
+# rls_current_user() would match rows whose column happens to be empty too.
+statement ok
+SET rls_user = '';
+
+query I
+SELECT rls_current_user();
+----
+NULL
+
+query I
+SELECT count(*) FROM docs;
+----
+0
+
+statement ok
+RESET rls_user;
+
+query I
+SELECT rls_current_user();
+----
+NULL
+
+# There is no SQL surface for the binding: no function, no setting, no table to write it through.
+statement error
+SELECT rls_bind_identity('alice');
+----
+<REGEX>:.*rls_bind_identity.*
+
+statement error
+SET rls_identity = 'alice';
+----
+<REGEX>:.*rls_identity.*
+
+# The state a binding lives in is not a catalog object, so introspection cannot surface it either.
+query I
+SELECT count(*) FROM duckdb_settings() WHERE name LIKE '%identity%';
+----
+0
