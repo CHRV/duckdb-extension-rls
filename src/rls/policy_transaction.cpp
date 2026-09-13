@@ -1,10 +1,12 @@
 #include "rls/policy_transaction.hpp"
 
+#include "duckdb/common/mutex.hpp"
 #include "duckdb/common/enums/optimizer_type.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_config.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/main/prepared_statement_data.hpp"
 #include "rls/principal.hpp"
 
 #include <algorithm>
@@ -117,28 +119,69 @@ bool RLSTransactionState::AnyTableProtected(ClientContext &context) {
 	return false;
 }
 
+void RLSTransactionState::RefuseUnenforced(ClientContext &context) {
+	auto &client_config = ClientConfig::GetConfig(context);
+	auto &db_config = DBConfig::GetConfig(context);
+	auto optimizer_off = !client_config.enable_optimizer;
+	bool extension_off;
+	{
+		// disabled_optimizers lives on DBConfig, so it is shared by every connection, and every
+		// legitimate writer holds config_lock (DBConfig::SetOption takes it before calling the
+		// setting's set_global). Reading or erasing without it races a concurrent SET GLOBAL
+		// replacing the whole set - not a stale read but a torn one, which corrupts the heap.
+		// enable_optimizer next to it is ClientConfig, private to this connection, and needs none.
+		lock_guard<mutex> config_guard(db_config.config_lock);
+		extension_off = db_config.options.disabled_optimizers.count(OptimizerType::EXTENSION) > 0;
+		db_config.options.disabled_optimizers.erase(OptimizerType::EXTENSION);
+	}
+	client_config.enable_optimizer = true;
+
+	throw PermissionException(
+	    "row-level security is applied while the query is optimized, so running without the optimizer would run "
+	    "without it. %s has been reset and the query refused; disable row-level security on every table it "
+	    "protects if the query really has to run unoptimized.",
+	    optimizer_off ? "enable_optimizer" : (extension_off ? "disabled_optimizers" : "the optimizer setting"));
+}
+
 void RLSTransactionState::QueryBegin(ClientContext &context) {
+	enforcement_ran = false;
 	protecting_anything = AnyTableProtected(context) && !RLSMayBypass(context);
 	if (!protecting_anything) {
 		return;
 	}
 	auto &client_config = ClientConfig::GetConfig(context);
 	auto &db_config = DBConfig::GetConfig(context);
-	auto optimizer_off = !client_config.enable_optimizer;
-	auto extension_off = db_config.options.disabled_optimizers.count(OptimizerType::EXTENSION) > 0;
-	if (!optimizer_off && !extension_off) {
+	bool extension_off;
+	{
+		lock_guard<mutex> config_guard(db_config.config_lock);
+		extension_off = db_config.options.disabled_optimizers.count(OptimizerType::EXTENSION) > 0;
+	}
+	if (client_config.enable_optimizer && !extension_off) {
 		return;
 	}
-	// Putting the setting back before refusing is what keeps the session usable: the query that
-	// would have run unprotected is the one that fails, and the next one runs normally. Leaving it
-	// off would make even the statement that turns it back on unrunnable.
-	client_config.enable_optimizer = true;
-	db_config.options.disabled_optimizers.erase(OptimizerType::EXTENSION);
-	throw PermissionException(
-	    "row-level security is applied while the query is optimized, so running without the optimizer would run "
-	    "without it. %s has been reset and the query refused; disable row-level security on every table it "
-	    "protects if the query really has to run unoptimized.",
-	    optimizer_off ? "enable_optimizer" : "disabled_optimizers");
+	// Refusing here rather than waiting for OnFinalizePrepare is what gives the clear error for the
+	// ordinary case, where the session turned the optimizer off itself and no race is involved.
+	RefuseUnenforced(context);
+}
+
+void RLSTransactionState::MarkEnforcementRan() {
+	enforcement_ran = true;
+}
+
+RebindQueryInfo RLSTransactionState::OnFinalizePrepare(ClientContext &context, PreparedStatementData &prepared,
+                                                       PreparedStatementMode) {
+	if (!protecting_anything || enforcement_ran) {
+		return RebindQueryInfo::DO_NOT_REBIND;
+	}
+	if (!prepared.properties.bound_all_parameters) {
+		// Planning stopped before it reached the optimizer, so there is no plan yet for the pass to
+		// have run on. Binding the parameters re-plans, and comes back through here.
+		return RebindQueryInfo::DO_NOT_REBIND;
+	}
+	// The plan exists and enforcement never saw it. Between QueryBegin and now, someone switched
+	// extension optimizers off database-wide.
+	RefuseUnenforced(context);
+	return RebindQueryInfo::DO_NOT_REBIND;
 }
 
 bool RLSTransactionState::CanRequestRebind() {

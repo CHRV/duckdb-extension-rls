@@ -258,7 +258,18 @@ Because policies are applied while the query is optimized, a session that disabl
 would read every protected table unfiltered. `PRAGMA disable_optimizer` and
 `SET disabled_optimizers = 'extension'` are therefore refused while any table is protected: the
 setting is put back and the query fails. Disable RLS on the tables involved if a query really has
-to run unoptimized. Any other optimizer can be disabled freely.
+to run unoptimized. Any other optimizer can be disabled freely. A connection that may bypass is
+exempt - it was not going to be enforced against anyway - and can run unoptimized.
+
+Checking that at the start of a query is not enough on its own. `enable_optimizer` is per
+connection, but `disabled_optimizers` lives on `DBConfig` and is shared by every connection, so
+another session can switch extension optimizers off in the window between the check and this
+statement being optimized - and that session needs no privilege at all, since the setting is plain
+DuckDB. The check at query start is therefore backed by a second one in `OnFinalizePrepare`, which
+runs once the plan exists and asks whether the enforcement pass was reached at all. A precondition
+has a window; an invariant verified after the fact does not. `make test_race` holds the setting
+down from one connection while another reads a protected table, and fails on any query that comes
+back unfiltered.
 
 ## What a policy expression may contain
 
@@ -341,13 +352,20 @@ subquery are refused when the policy is declared - as they are in PostgreSQL.
 ## Running the tests
 
 ```sh
-make test             # the sqllogictest suite
-make test_principal   # the C++ seam
+make test        # the sqllogictest suite
+make test_cpp    # the C++ tests: test_principal and test_race
 ```
 
-`make test_principal` builds `test/cpp/principal_test.cpp` against the release library and runs it.
-It exists because `RLSBindPrincipal` has no SQL spelling - that is the point of it - so
-sqllogictest cannot reach the seam. It covers the three capabilities independently, that releasing
-a principal releases them, and that an empty identity is refused. It is a standalone program rather
-than a case in the unittest binary because the extension CI-tools build passes
+The two C++ tests build against the release library and run as standalone programs, rather than as
+cases in the unittest binary, because the extension CI-tools build passes
 `ENABLE_UNITTEST_CPP_TESTS=FALSE`.
+
+`test_principal` exists because `RLSBindPrincipal` has no SQL spelling - that is the point of it -
+so sqllogictest cannot reach the seam. It covers the three capabilities independently, that
+releasing a principal releases them, and that an empty identity is refused.
+
+`test_race` needs two connections running at once, which sqllogictest also cannot express. It holds
+`disabled_optimizers` down from one connection while another reads a protected table, and fails if
+any query comes back unfiltered. Both refusals and correctly filtered results are passes; the run
+reports as inconclusive if the attacker never won the race, so a green result cannot come from the
+test failing to exercise anything.

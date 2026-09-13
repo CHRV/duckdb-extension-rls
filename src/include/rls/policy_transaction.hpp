@@ -30,6 +30,20 @@ public:
 	//! read every protected table unfiltered.
 	void QueryBegin(ClientContext &context) override;
 
+	//! Asks the same question again once the plan exists, and this is the check that actually
+	//! holds. QueryBegin reads a precondition, and disabled_optimizers is database-wide: another
+	//! connection can switch extension optimizers off in the window between that check and this
+	//! statement being optimized, and the plan comes back with no filter in it. Nothing about that
+	//! connection has to be privileged - the setting is plain DuckDB - so the window is reachable
+	//! by anyone who can send SQL. Verifying after the fact that the pass ran leaves no window.
+	RebindQueryInfo OnFinalizePrepare(ClientContext &context, PreparedStatementData &prepared_statement,
+	                                  PreparedStatementMode mode) override;
+
+	//! Recorded by the enforcement pass itself, as the first thing it does. The question is whether
+	//! the pass was reached at all, not whether it found work, so this is set ahead of every early
+	//! return it makes.
+	void MarkEnforcementRan();
+
 	//! A statement prepared before a policy existed carries a plan with no filter in it, and policy
 	//! changes are invisible to the catalog version DuckDB watches to decide on a rebind. So while
 	//! any table is protected, a prepared statement is re-planned on execution rather than replayed.
@@ -50,9 +64,17 @@ private:
 	bool AnyTableProtected(ClientContext &context);
 
 	vector<RLSOperation> pending;
+	//! Resets whichever optimizer setting is off and fails the query, naming the setting. Putting
+	//! it back first is what keeps the session usable: the query that would have run unprotected is
+	//! the one that fails, and the next one runs normally.
+	void RefuseUnenforced(ClientContext &context);
+
 	//! Whether any table was protected when the current query began. CanRequestRebind carries no
 	//! context to look it up with, and QueryBegin runs before anything is planned.
 	bool protecting_anything = false;
+	//! Whether the enforcement pass ran for the plan being prepared. Reset at the start of every
+	//! query.
+	bool enforcement_ran = false;
 };
 
 } // namespace duckdb

@@ -328,6 +328,11 @@ static bool IsMaintenancePlan(const LogicalOperator &plan) {
 }
 
 static void RLSOptimizerEntryPoint(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+	// Ahead of every early return below: what OnFinalizePrepare needs to know is whether this pass
+	// was reached at all, not whether it found anything to do. If extension optimizers are switched
+	// off database-wide after the query began, this line is what never runs.
+	RLSTransactionState::Get(input.context).MarkEnforcementRan();
+
 	if (!plan || IsMaintenancePlan(*plan)) {
 		return;
 	}
