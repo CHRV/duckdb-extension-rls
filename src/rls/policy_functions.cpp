@@ -505,7 +505,11 @@ void RegisterRLSFunctions(ExtensionLoader &loader) {
 	TableFunction rls_policies("rls_policies", {}, RLSListFunc, RLSPoliciesBind, RLSPoliciesInit);
 	loader.RegisterFunction(rls_policies);
 
+	// Never called by name: the guard is built as a bound expression directly. It is registered so
+	// that a plan carrying one can be serialized and read back, which resolves the function through
+	// the catalog.
 	loader.RegisterFunction(GetRLSCheckGuardFunction());
+
 
 	ScalarFunction current_user("rls_current_user", {}, LogicalType::VARCHAR, RLSCurrentUserFunc);
 	// VOLATILE on purpose. A CONSISTENT function gets folded into a constant while the policy is
