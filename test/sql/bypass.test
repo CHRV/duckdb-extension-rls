@@ -129,3 +129,11 @@ query I
 SELECT count(*) FROM docs;
 ----
 1
+
+# The setting is only the default answer to the bypass question: an application replaces it with a
+# check of its own through RLSSetBypassCheck, which has no SQL spelling. There is nothing to see
+# from here - that seam is covered by make test_bypass - except that no query can reach it.
+statement error
+SELECT rls_set_bypass_check();
+----
+does not exist

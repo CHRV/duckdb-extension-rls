@@ -112,6 +112,14 @@ bool RLSPolicyStore::HasEnabledTable() const {
 	return enabled_tables > 0;
 }
 
+void RLSPolicyStore::SetBypassCheck(rls_bypass_check_t check) {
+	bypass_check = check ? check : RLSBypassFromSetting;
+}
+
+rls_bypass_check_t RLSPolicyStore::GetBypassCheck() const {
+	return bypass_check;
+}
+
 bool RLSPolicyStore::TryGetState(const RLSTableKey &key, RLSTableState &result) {
 	lock_guard<mutex> guard(store_lock);
 	auto entry = tables.find(key);

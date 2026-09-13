@@ -399,6 +399,22 @@ unique_ptr<Expression> MakeRLSCheckGuard(unique_ptr<Expression> predicate, const
 }
 
 //===--------------------------------------------------------------------===//
+// The rls_bypass setting
+//===--------------------------------------------------------------------===//
+
+//! An embedder that installed its own check answers the bypass question itself, so this setting
+//! decides nothing any more. Refusing it is what keeps that legible: a session that believes it
+//! switched enforcement off and did not is worse off than one that cannot switch it at all. A
+//! check that wants the setting to still count reads it, with RLSBypassFromSetting or otherwise.
+static void RLSBypassSettingCallback(ClientContext &context, SetScope, Value &) {
+	if (!RLSBypassCheckIsDefault(context)) {
+		throw PermissionException(
+		    "this database answers the bypass question with a check installed by the embedding application, so "
+		    "rls_bypass does not apply to it and cannot be changed from SQL");
+	}
+}
+
+//===--------------------------------------------------------------------===//
 // Registration
 //===--------------------------------------------------------------------===//
 
@@ -408,7 +424,7 @@ void RegisterRLSFunctions(ExtensionLoader &loader) {
 	                          "Whether this connection reads and writes protected tables unfiltered and "
 	                          "unchecked. SET rls_bypass = true applies to one connection, SET GLOBAL "
 	                          "rls_bypass = true to the database; false unless asked for",
-	                          LogicalType::BOOLEAN, Value::BOOLEAN(false));
+	                          LogicalType::BOOLEAN, Value::BOOLEAN(false), RLSBypassSettingCallback);
 
 	TableFunctionSet enable_set("enable_rls");
 	enable_set.AddFunction(TableFunction({LogicalType::VARCHAR}, EnableRLSFunc, RLSTableBind, RLSActionInit));

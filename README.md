@@ -110,34 +110,68 @@ nothing configured the comparison yields `NULL`, which hides every row rather th
 
 ### Bypassing
 
-One setting, false unless asked for:
+Enforcement asks exactly one question about authority: *may this connection read and write every
+protected table with no filter and no `WITH CHECK`* - what a backup, a restore or a migration
+needs. It is all-or-nothing rather than per-table: a per-table bypass is already expressible as a
+policy, and making it a capability would be the first half of a grant system.
+
+That is the whole of the authority surface. Everything else the extension does - which filter goes
+on which scan, how permissive and restrictive policies combine, what a `WITH CHECK` is evaluated
+against - is mechanism, and is not configurable: it is the thing being guaranteed.
+
+#### The default answer: a setting
+
+False unless asked for.
 
 ```sql
 SET rls_bypass = true;          -- this connection
 SET GLOBAL rls_bypass = true;   -- every connection that has not set its own
 ```
 
-A bypassing connection reads and writes every protected table with no filter and no `WITH CHECK` -
-what a backup, a restore or a migration needs - and may run with the optimizer off, since
-enforcement was not going to apply to it anyway. It is all-or-nothing rather than per-table: a
-per-table bypass is already expressible as a policy, and making it a capability would be the first
-half of a grant system.
+A bypassing connection also runs fine with the optimizer off, since enforcement was not going to
+apply to it anyway.
 
-This is the whole of the authority surface. Everything else the extension does - which filter goes
-on which scan, how permissive and restrictive policies combine, what a `WITH CHECK` is evaluated
-against - is mechanism, and is not configurable: it is the thing being guaranteed.
+This is a plain DuckDB setting, so **anything that can send arbitrary SQL can turn enforcement off
+for itself**, and can equally drop the policies with `drop_policy()` or `ALTER TABLE ... DISABLE
+ROW LEVEL SECURITY`. It holds against a client that sends queries the application composed; it does
+not hold against a client handed a raw SQL console. For an embedded database, where raw SQL does
+not usually reach the user, that is the whole of what is needed.
 
-#### What the boundary actually is
+#### Answering it yourself
 
-`rls_bypass` is a plain DuckDB setting, so **anything that can send arbitrary SQL can turn
-enforcement off for itself**, and can equally drop the policies with `drop_policy()` or
-`ALTER TABLE ... DISABLE ROW LEVEL SECURITY`. That is deliberate, and it is the line worth being
-explicit about: this extension is a *mechanism* for applying policies to plans, and the policy
-about who may bypass belongs to whoever builds the SQL. It holds against a client that sends
-queries the application composed; it does not hold against a client handed a raw SQL console.
+An application that needs a boundary SQL cannot cross replaces the answer, from C++:
 
-An application that needs the stronger boundary keeps raw SQL away from its users - which is what
-an embedded database usually looks like - and simply never emits `SET rls_bypass`.
+```cpp
+#include "rls/bypass.hpp"
+
+static bool ServiceAccountsBypass(ClientContext &context) {
+    auto state = context.registered_state->Get<MyAuthState>(MyAuthState::REGISTERED_NAME);
+    return state && state->is_service_account;     // state SQL can neither write nor see
+}
+
+void MyExtension::Load(ExtensionLoader &loader) {
+    RLSSetBypassCheck(loader.GetDatabaseInstance(), ServiceAccountsBypass);
+}
+```
+
+Note the shape: an extension doing authorisation **calls** this, it does not implement an interface
+this extension registers. There is nothing to register, no ordering between plugins, and no
+callback running inside a half-optimized plan. `RLSSetBypassCheck` has no SQL spelling, so a client
+that can only send queries can neither install a check nor remove one.
+
+An installed check **replaces** the setting rather than adding to it, and `SET rls_bypass` is
+refused from then on rather than silently ignored - a session that believes it switched enforcement
+off and did not is worse off than one that cannot switch it at all. A check that wants the setting
+to still count calls `RLSBypassFromSetting` itself. Passing `nullptr` puts the default back.
+
+Install it while the database is being set up, before connections start serving queries: the
+pointer is read on every query, and swapping it under a running one gives that query whichever
+answer it happened to read.
+
+One thing this does not change: whoever is in the process is trusted. Any extension loaded
+alongside can call `RLSSetBypassCheck`, just as it could reach the policy store directly. The
+boundary being claimed is **code running in the process** against **SQL arriving over the wire**,
+and no more than that.
 
 ## Semantics
 
@@ -327,14 +361,20 @@ subquery are refused when the policy is declared - as they are in PostgreSQL.
 
 ```sh
 make test        # the sqllogictest suite
-make test_cpp    # test_race
+make test_cpp    # the C++ tests: test_bypass and test_race
 ```
 
-`test_race` builds against the release library and runs as a standalone program, rather than as a
-case in the unittest binary, because the extension CI-tools build passes
+The two C++ tests build against the release library and run as standalone programs, rather than as
+cases in the unittest binary, because the extension CI-tools build passes
 `ENABLE_UNITTEST_CPP_TESTS=FALSE`.
 
-It needs two connections running at once, which sqllogictest also cannot express. It holds
+`test_bypass` exists because `RLSSetBypassCheck` has no SQL spelling - that is the point of it - so
+sqllogictest cannot reach the seam. It installs the check an application doing its own
+authorisation would write, one reading per-connection state SQL can neither write nor see, and
+covers that it replaces the setting rather than adding to it, that `SET rls_bypass` is refused
+while it is installed, and that `nullptr` puts the default back.
+
+`test_race` needs two connections running at once, which sqllogictest also cannot express. It holds
 `disabled_optimizers` down from one connection while another reads a protected table, and fails if
 any query comes back unfiltered. Both refusals and correctly filtered results are passes; the run
 reports as inconclusive if the attacker never won the race, so a green result cannot come from the

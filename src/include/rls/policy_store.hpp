@@ -7,6 +7,7 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/planner/expression.hpp"
 #include "duckdb/storage/object_cache.hpp"
+#include "rls/bypass.hpp"
 
 namespace duckdb {
 
@@ -119,10 +120,18 @@ public:
 	//! decide whether enforcement has anything to protect.
 	bool HasEnabledTable() const;
 
+	//! The question enforcement asks about authority; see rls/bypass.hpp. Held here because it is
+	//! scoped exactly as the policies are - one database, unreachable from SQL, for the life of the
+	//! instance - and read on every query, so it is an atomic rather than something guarded by
+	//! store_lock.
+	void SetBypassCheck(rls_bypass_check_t check);
+	rls_bypass_check_t GetBypassCheck() const;
+
 private:
 	mutex store_lock;
 	unordered_map<RLSTableKey, RLSTableState, RLSTableKeyHash> tables;
 	atomic<idx_t> enabled_tables {0};
+	atomic<rls_bypass_check_t> bypass_check {RLSBypassFromSetting};
 };
 
 //! Resolves a user-supplied table reference to a canonical key, throwing if the table does not
