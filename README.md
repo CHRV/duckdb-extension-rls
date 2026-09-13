@@ -159,16 +159,18 @@ this extension registers. There is nothing to register, no ordering between plug
 callback running inside a half-optimized plan. `RLSSetBypassCheck` has no SQL spelling, so a client
 that can only send queries can neither install a check nor remove one.
 
-An installed check **replaces** the setting rather than adding to it: `SET rls_bypass = true` is
-refused from then on rather than silently ignored - a session that believes it bypassed enforcement
-and did not is worse off than one that cannot ask at all. Switching it off and resetting it stay
-allowed, so a value left over from before the check was installed can always be cleared rather than
-reading `true` on a connection that is being filtered like any other. A check that wants the
-setting to still count calls `RLSBypassFromSetting` itself; `nullptr` puts the default back.
+An installed check **replaces** the setting rather than adding to it. Every spelling of
+`SET rls_bypass` is refused from then on - on, off and `RESET` alike - rather than silently
+ignored: a session that believes it switched enforcement off and did not is worse off than one that
+cannot ask at all, and leaving any of them working would say the setting still means something
+here. Installing a check clears the setting first, so it reads `false` from then on rather than
+whatever it was holding. A check that wants the setting to still count calls `RLSBypassFromSetting`
+itself; `nullptr` puts the default back.
 
-Install it while the database is being set up, before connections start serving queries: the
-pointer is read on every query, and swapping it under a running one gives that query whichever
-answer it happened to read.
+Install it while the database is being set up, before connections start serving queries. Two
+reasons: the pointer is read on every query, and swapping it under a running one gives that query
+whichever answer it happened to read; and the clearing above reaches the database-wide value of the
+setting, not one a session had already set for itself.
 
 One thing this does not change: whoever is in the process is trusted. Any extension loaded
 alongside can call `RLSSetBypassCheck`, just as it could reach the policy store directly. The

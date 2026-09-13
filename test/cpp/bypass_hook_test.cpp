@@ -82,20 +82,24 @@ int main() {
 		Check("so it cannot be used to bypass", VisibleRows(alice) == 1);
 	}
 
-	printf("\n-- a value left over from before it was installed can still be cleared\n");
+	printf("\n-- and every other spelling of the setting, so it is not half-working\n");
+	{
+		Connection alice(db);
+		Check("SET rls_bypass = false is refused too", alice.Query("SET rls_bypass = false")->HasError());
+		Check("as is RESET", alice.Query("RESET rls_bypass")->HasError());
+	}
+
+	printf("\n-- installing one clears the setting rather than leaving it stale\n");
 	{
 		Connection stale(db);
 		stale.Query("SET VARIABLE app_user = 'alice'");
-		// As if it had been set before the check was installed: the check decides, so the value is
-		// stale rather than dangerous - but it reads true on a connection that is being filtered,
-		// and something has to be able to correct that.
+		// As if it had been switched on before the check was installed. Nothing could correct it
+		// afterwards, since every write is refused, so installing the check is what clears it.
 		RLSSetBypassCheck(*db.instance, nullptr);
-		stale.Query("SET rls_bypass = true");
+		stale.Query("SET GLOBAL rls_bypass = true");
 		RLSSetBypassCheck(*db.instance, ServiceAccountsBypass);
-		Check("the check decides, not the leftover value", VisibleRows(stale) == 1);
-		Check("switching it off is allowed", !stale.Query("SET rls_bypass = false")->HasError());
-		Check("and so is resetting it", !stale.Query("RESET rls_bypass")->HasError());
-		Check("so it reads what it means",
+		Check("the check decides, not the value it held", VisibleRows(stale) == 1);
+		Check("and the setting reads what it means",
 		      stale.Query("SELECT current_setting('rls_bypass')")->GetValue(0, 0).ToString() == "false");
 	}
 
