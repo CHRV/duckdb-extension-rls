@@ -302,8 +302,8 @@ SELECT id, dept, tag FROM sd2;
 ----
 1	10	y
 
-# A volatile DEFAULT cannot be checked at all: the guard evaluates it once and the write evaluates
-# it again, so the value the policy approved would not be the value stored.
+# A DEFAULT is evaluated by the plan feeding the write, not by the write itself, so the check reads
+# the same computed value the row will hold - a volatile one included.
 statement ok
 CREATE SEQUENCE seq;
 
@@ -316,24 +316,34 @@ CALL enable_rls('vd');
 statement ok
 CALL create_policy('even_ids', 'vd', 'id % 2 = 0');
 
+# The first value the sequence hands out is odd, so the row the DEFAULT builds is refused.
 statement error
 INSERT INTO vd (tag) VALUES ('x');
 ----
-volatile
+new row violates row-level security policy for table "vd"
 
-# Supplying the column explicitly is checkable, and the sequence was left alone.
+# The second is even, and the row that gets stored is the one the check saw.
+statement ok
+INSERT INTO vd (tag) VALUES ('y');
+
+query II
+SELECT id, tag FROM vd;
+----
+2	y
+
+# Supplying the column explicitly is checked the same way, and leaves the sequence alone.
 statement error
 INSERT INTO vd VALUES (1, 'x');
 ----
 new row violates row-level security policy
 
 statement ok
-INSERT INTO vd VALUES (2, 'x');
+INSERT INTO vd VALUES (4, 'x');
 
 query I
 SELECT nextval('seq');
 ----
-1
+3
 
 # A policy that does not read the column does not care what its DEFAULT is.
 statement ok
@@ -345,6 +355,7 @@ CALL create_policy('tag_x', 'vd', 'tag = ''x''');
 statement ok
 INSERT INTO vd (tag) VALUES ('x');
 
+# The rows carrying the even ids are no longer the visible ones: this policy reads tag, not id.
 query I
 SELECT count(*) FROM vd;
 ----

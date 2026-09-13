@@ -110,8 +110,10 @@ UPDATE targets SET title = 'z' WHERE id IN (SELECT id FROM targets WHERE owner =
 statement ok
 CALL drop_policy('visible', 'targets');
 
-# INSERT ... ON CONFLICT DO UPDATE modifies the conflicting row inside the insert operator: there
-# is no scan to filter and no new-row layout to check, so it is refused rather than let through.
+# A merge decides per source row whether to insert, update or delete and carries all three out
+# inside one operator against the table itself: there is no scan to filter and no single new-row
+# layout to check, so it is refused rather than let through. INSERT ... ON CONFLICT is planned as
+# one, so both of its forms are refused too.
 statement ok
 CREATE TABLE keyed (id INTEGER PRIMARY KEY, owner VARCHAR, title VARCHAR);
 
@@ -130,6 +132,19 @@ INSERT INTO keyed VALUES (2, 'alice', 'pwned') ON CONFLICT (id) DO UPDATE SET ti
 ON CONFLICT
 
 statement error
+INSERT INTO keyed VALUES (2, 'alice', 'skipped'), (3, 'alice', 'c') ON CONFLICT DO NOTHING;
+----
+MERGE INTO
+
+statement error
+MERGE INTO keyed USING (SELECT 5 AS id, 'alice' AS owner, 'e' AS title) s ON keyed.id = s.id
+WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.owner, s.title);
+----
+MERGE INTO
+
+# INSERT OR REPLACE stays an insert operator carrying a conflict action of its own, and is refused
+# on the same grounds.
+statement error
 INSERT OR REPLACE INTO keyed VALUES (2, 'alice', 'pwned');
 ----
 ON CONFLICT
@@ -139,21 +154,21 @@ SELECT id, title FROM keyed ORDER BY id;
 ----
 1	a
 
-# DO NOTHING writes nothing, so there is nothing to check: the fresh row is inserted and checked,
-# the conflicting one is skipped.
+# Only the merge's own target matters: a table with no policies takes one as an ordinary statement.
 statement ok
-INSERT INTO keyed VALUES (2, 'alice', 'skipped'), (3, 'alice', 'c') ON CONFLICT DO NOTHING;
+CREATE TABLE plain (id INTEGER PRIMARY KEY, title VARCHAR);
+
+statement ok
+INSERT INTO plain VALUES (1, 'a');
+
+statement ok
+INSERT INTO plain VALUES (1, 'b'), (2, 'c') ON CONFLICT DO NOTHING;
 
 query II
-SELECT id, title FROM keyed ORDER BY id;
+SELECT id, title FROM plain ORDER BY id;
 ----
 1	a
-3	c
-
-statement error
-INSERT INTO keyed VALUES (4, 'bob', 'd') ON CONFLICT DO NOTHING;
-----
-new row violates row-level security policy
+2	c
 
 # Enforcement is an optimizer pass, so turning the optimizer off would turn it off. That is
 # refused, and the setting is put back so the session stays usable.
@@ -168,7 +183,7 @@ row-level security
 query I
 SELECT count(*) FROM keyed;
 ----
-2
+1
 
 statement ok
 SET disabled_optimizers = 'extension';
@@ -181,7 +196,7 @@ row-level security
 query I
 SELECT count(*) FROM keyed;
 ----
-2
+1
 
 # Disabling an unrelated optimizer is nobody's business but the user's.
 statement ok
@@ -190,7 +205,7 @@ SET disabled_optimizers = 'filter_pushdown';
 query I
 SELECT count(*) FROM keyed;
 ----
-2
+1
 
 statement ok
 SET disabled_optimizers = '';
@@ -212,7 +227,7 @@ SET rls_user = 'alice';
 query I con1
 SELECT count(*) FROM keyed;
 ----
-2
+1
 
 # A statement prepared before RLS was enabled must not keep its unfiltered plan.
 statement ok

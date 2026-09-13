@@ -11,6 +11,7 @@
 #include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_delete.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/operator/logical_merge_into.hpp"
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/unordered_set.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
@@ -49,14 +50,14 @@ static vector<idx_t> EnsureColumnsProjected(LogicalGet &get, const vector<idx_t>
 
 //! Points every column reference at the scan: the table index becomes the scan's, and the binding
 //! index becomes the column's position in the scan's projection.
-static void RewireOntoScan(Expression &expr, idx_t scan_table_index, const vector<idx_t> &mapping) {
-	if (expr.type == ExpressionType::BOUND_COLUMN_REF) {
+static void RewireOntoScan(Expression &expr, TableIndex scan_table_index, const vector<idx_t> &mapping) {
+	if (expr.GetExpressionType() == ExpressionType::BOUND_COLUMN_REF) {
 		auto &col_ref = expr.Cast<BoundColumnRefExpression>();
-		if (col_ref.binding.column_index >= mapping.size()) {
+		if (col_ref.BindingMutable().column_index >= mapping.size()) {
 			throw InternalException("RLS policy expression references an unmapped column binding");
 		}
-		col_ref.binding.table_index = scan_table_index;
-		col_ref.binding.column_index = mapping[col_ref.binding.column_index];
+		col_ref.BindingMutable().table_index = scan_table_index;
+		col_ref.BindingMutable().column_index = ProjectionIndex(mapping[col_ref.BindingMutable().column_index]);
 	}
 	ExpressionIterator::EnumerateChildren(
 	    expr, [&](Expression &child) { RewireOntoScan(child, scan_table_index, mapping); });
@@ -83,7 +84,7 @@ static unique_ptr<Expression> CombineWith(unique_ptr<Expression> left, unique_pt
 //! without granting anything denies every row instead of letting them all through.
 static unique_ptr<Expression> BuildCommandPredicate(ClientContext &context, const RLSTableState &state,
                                                     RLSCommand command, LogicalGet &get, TableCatalogEntry &table,
-                                                    const string &table_alias, idx_t scan_table_index) {
+                                                    const string &table_alias, TableIndex scan_table_index) {
 	unique_ptr<Expression> permissive;
 	unique_ptr<Expression> restrictive;
 	bool has_permissive = false;
@@ -121,7 +122,7 @@ static unique_ptr<Expression> BuildCommandPredicate(ClientContext &context, cons
 static unique_ptr<Expression> BuildRLSPredicate(ClientContext &context, const RLSTableState &state,
                                                 const vector<RLSCommand> &commands, LogicalGet &get,
                                                 TableCatalogEntry &table, const string &table_alias,
-                                                idx_t scan_table_index) {
+                                                TableIndex scan_table_index) {
 	unique_ptr<Expression> predicate;
 	for (auto command : commands) {
 		auto part = BuildCommandPredicate(context, state, command, get, table, table_alias, scan_table_index);
@@ -140,13 +141,13 @@ static unique_ptr<Expression> BuildRLSPredicate(ClientContext &context, const RL
 static void WrapGetWithRLSFilter(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan, LogicalGet &get,
                                  const RLSTableState &state, const vector<RLSCommand> &commands,
                                  TableCatalogEntry &table) {
-	idx_t original_table_index = get.table_index;
+	auto original_table_index = get.table_index;
 	idx_t original_output_size = get.GetColumnIds().size();
 
-	idx_t scan_table_index = input.optimizer.binder.GenerateTableIndex();
+	auto scan_table_index = input.optimizer.binder.GenerateTableIndex();
 	get.table_index = scan_table_index;
 
-	auto predicate = BuildRLSPredicate(input.context, state, commands, get, table, table.name, scan_table_index);
+	auto predicate = BuildRLSPredicate(input.context, state, commands, get, table, table.name.GetIdentifierName(), scan_table_index);
 
 	auto filter = make_uniq<LogicalFilter>(std::move(predicate));
 	filter->children.emplace_back(std::move(plan));
@@ -156,7 +157,7 @@ static void WrapGetWithRLSFilter(OptimizerExtensionInput &input, unique_ptr<Logi
 	vector<unique_ptr<Expression>> projection_list;
 	for (idx_t i = 0; i < original_output_size; i++) {
 		projection_list.push_back(
-		    make_uniq<BoundColumnRefExpression>(filter->types[i], ColumnBinding(scan_table_index, i)));
+		    make_uniq<BoundColumnRefExpression>(filter->types[i], ColumnBinding(scan_table_index, ProjectionIndex(i))));
 	}
 	auto projection = make_uniq<LogicalProjection>(original_table_index, std::move(projection_list));
 	projection->children.emplace_back(std::move(filter));
@@ -224,19 +225,38 @@ static vector<RLSCommand> CommandsForScan(const RLSPlanState &rls_state, const R
 	return {RLSCommand::SELECT};
 }
 
-//! LogicalOperatorType reserves [100, 124] for data modification; this build knows INSERT, DELETE
-//! and UPDATE in that range. An operator that lands there in some later DuckDB - MERGE INTO is the
-//! one on its way - writes rows through a path with no WITH CHECK behind it, and would otherwise
-//! fall into the generic descent below: read filters applied to its scans, nothing at all applied
-//! to what it writes. Failing the query is the only safe default, and it converts a silent hole
-//! into an error the first time such a statement is run.
+//! LogicalOperatorType reserves [100, 124] for data modification; this build knows INSERT, DELETE,
+//! UPDATE and MERGE INTO in that range. An operator that lands there in some later DuckDB writes
+//! rows through a path with no WITH CHECK behind it, and would otherwise fall into the generic
+//! descent below: read filters applied to its scans, nothing at all applied to what it writes.
+//! Failing the query is the only safe default, and it converts a silent hole into an error the
+//! first time such a statement is run.
 static bool IsUnhandledWriteOperator(LogicalOperatorType type) {
 	auto value = static_cast<uint8_t>(type);
 	if (value < 100 || value > 124) {
 		return false;
 	}
 	return type != LogicalOperatorType::LOGICAL_INSERT && type != LogicalOperatorType::LOGICAL_DELETE &&
-	       type != LogicalOperatorType::LOGICAL_UPDATE;
+	       type != LogicalOperatorType::LOGICAL_UPDATE && type != LogicalOperatorType::LOGICAL_MERGE_INTO;
+}
+
+//! A merge decides per source row whether to insert, update or delete, and carries out all three
+//! inside one operator against the table itself. There is no scan to filter, so the row it
+//! overwrites need not have been visible, and no single new-row layout to build a check against.
+//! The parser also plans INSERT ... ON CONFLICT DO UPDATE as one of these. Neither can be
+//! enforced, so neither is allowed to run against a protected table - but a merge into a table
+//! with no policies is an ordinary statement, and its reads are filtered like any other.
+static void RefuseMergeIntoProtectedTable(OptimizerExtensionInput &input, LogicalMergeInto &merge) {
+	RLSTableState state;
+	if (!RLSTransactionState::Get(input.context)
+	         .TryGetEnabledState(input.context, RLSTableKeyFor(merge.table), state)) {
+		return;
+	}
+	throw NotImplementedException(
+	    "MERGE INTO, and the INSERT ... ON CONFLICT DO UPDATE that is planned as one, modify the matching "
+	    "row inside the merge itself, where row-level security on table '%s' can be applied neither as a "
+	    "filter nor as a check. Use a plain INSERT, an UPDATE, a DELETE, or ON CONFLICT DO NOTHING.",
+	    merge.table.name.GetIdentifierName());
 }
 
 static void ApplyRLSToQueryPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan,
@@ -250,6 +270,9 @@ static void ApplyRLSToQueryPlan(OptimizerExtensionInput &input, unique_ptr<Logic
 		    "row-level security cannot be enforced on %s: this statement modifies rows through a path this "
 		    "extension does not know how to check. Disable row-level security on the tables involved to run it.",
 		    EnumUtil::ToString(plan->type));
+	}
+	if (plan->type == LogicalOperatorType::LOGICAL_MERGE_INTO) {
+		RefuseMergeIntoProtectedTable(input, plan->Cast<LogicalMergeInto>());
 	}
 
 	// The command a plan performs is not readable off its root: a RETURNING clause leaves a

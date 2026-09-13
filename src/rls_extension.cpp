@@ -4,6 +4,8 @@
 
 #include "duckdb.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/main/settings.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/planner/extension_callback.hpp"
 #include "rls/policy_functions.hpp"
 #include "rls/policy_transaction.hpp"
@@ -23,19 +25,29 @@ public:
 	}
 };
 
-static void LoadInternal(DatabaseInstance &instance) {
+static void LoadInternal(ExtensionLoader &loader) {
 	// Policies live in the DatabaseInstance object cache rather than in SQL tables, so there is no
 	// schema to bootstrap here and no way for a query to reach or rewrite them.
-	RegisterRLSFunctions(instance);
+	RegisterRLSFunctions(loader);
 
-	auto &config = DBConfig::GetConfig(instance);
-	config.optimizer_extensions.push_back(RLSOptimizerExtension());
-	config.parser_extensions.push_back(RLSParserExtension());
-	config.extension_callbacks.push_back(make_uniq<RLSConnectionCallback>());
+	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
+	OptimizerExtension::Register(config, RLSOptimizerExtension());
+	ParserExtension::Register(config, RLSParserExtension());
+	// ALTER TABLE ... ROW LEVEL SECURITY only reaches the extension through the parser override,
+	// and overrides are off unless a database opts in. The override looks at every query and
+	// declines everything that is not this one statement, which under either non-default setting
+	// leaves the query to be parsed normally. STRICT rather than FALLBACK because only STRICT
+	// surfaces the error the override reports for a statement it has claimed and found malformed;
+	// under FALLBACK that error is dropped and DuckDB's own syntax error takes its place. Set here
+	// rather than left to the embedder, because the statement syntax would otherwise be
+	// half-present and fail confusingly.
+	Settings::Set<AllowParserOverrideExtensionSetting>(loader.GetDatabaseInstance(), SetScope::GLOBAL,
+	                                                   Value("STRICT"));
+	ExtensionCallback::Register(config, make_shared_ptr<RLSConnectionCallback>());
 }
 
-void RlsExtension::Load(DuckDB &db) {
-	LoadInternal(*db.instance);
+void RlsExtension::Load(ExtensionLoader &loader) {
+	LoadInternal(loader);
 }
 
 std::string RlsExtension::Name() {
@@ -54,16 +66,7 @@ std::string RlsExtension::Version() const {
 
 extern "C" {
 
-DUCKDB_EXTENSION_API void rls_init(duckdb::DatabaseInstance &db) {
-	duckdb::DuckDB db_wrapper(db);
-	db_wrapper.LoadExtension<duckdb::RlsExtension>();
-}
-
-DUCKDB_EXTENSION_API const char *rls_version() {
-	return duckdb::DuckDB::LibraryVersion();
+DUCKDB_CPP_EXTENSION_ENTRY(rls, loader) { // NOLINT
+	duckdb::LoadInternal(loader);
 }
 }
-
-#ifndef DUCKDB_EXTENSION_MAIN
-#error DUCKDB_EXTENSION_MAIN not defined
-#endif

@@ -6,6 +6,8 @@
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_config.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/main/settings.hpp"
+#include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/main/prepared_statement_data.hpp"
 #include "rls/principal.hpp"
 
@@ -119,22 +121,32 @@ bool RLSTransactionState::AnyTableProtected(ClientContext &context) {
 	return false;
 }
 
+//! Whether either optimizer setting would keep the enforcement pass from running.
+static bool OptimizerWouldSkipRLS(ClientContext &context, bool &optimizer_off, bool &extension_off) {
+	optimizer_off = !Settings::Get<EnableOptimizerSetting>(context);
+	// DuckDB's own accessor rather than reaching into DBConfig::options: the set it reads is
+	// database-wide and its lock is private, so going through the public API is both the only way
+	// and the right one.
+	extension_off = Optimizer::OptimizerDisabled(context, OptimizerType::EXTENSION);
+	return optimizer_off || extension_off;
+}
+
 void RLSTransactionState::RefuseUnenforced(ClientContext &context) {
-	auto &client_config = ClientConfig::GetConfig(context);
-	auto &db_config = DBConfig::GetConfig(context);
-	auto optimizer_off = !client_config.enable_optimizer;
-	bool extension_off;
-	{
-		// disabled_optimizers lives on DBConfig, so it is shared by every connection, and every
-		// legitimate writer holds config_lock (DBConfig::SetOption takes it before calling the
-		// setting's set_global). Reading or erasing without it races a concurrent SET GLOBAL
-		// replacing the whole set - not a stale read but a torn one, which corrupts the heap.
-		// enable_optimizer next to it is ClientConfig, private to this connection, and needs none.
-		lock_guard<mutex> config_guard(db_config.config_lock);
-		extension_off = db_config.options.disabled_optimizers.count(OptimizerType::EXTENSION) > 0;
-		db_config.options.disabled_optimizers.erase(OptimizerType::EXTENSION);
+	bool optimizer_off, extension_off;
+	OptimizerWouldSkipRLS(context, optimizer_off, extension_off);
+
+	// Putting the settings back before refusing is what keeps the session usable: the query that
+	// would have run unprotected is the one that fails, and the next one runs normally. Both go
+	// through the public setters, which take DBConfig's lock themselves - disabled_optimizers is
+	// shared by every connection, and writing to it unsynchronized corrupts the heap rather than
+	// merely racing. Clearing the whole list rather than one entry is the price of the public API,
+	// and this is an error path.
+	if (optimizer_off) {
+		Settings::Set<EnableOptimizerSetting>(context, SetScope::SESSION, Value::BOOLEAN(true));
 	}
-	client_config.enable_optimizer = true;
+	if (extension_off) {
+		DBConfig::GetConfig(context).SetOptionByName(Identifier("disabled_optimizers"), Value(""));
+	}
 
 	throw PermissionException(
 	    "row-level security is applied while the query is optimized, so running without the optimizer would run "
@@ -149,14 +161,8 @@ void RLSTransactionState::QueryBegin(ClientContext &context) {
 	if (!protecting_anything) {
 		return;
 	}
-	auto &client_config = ClientConfig::GetConfig(context);
-	auto &db_config = DBConfig::GetConfig(context);
-	bool extension_off;
-	{
-		lock_guard<mutex> config_guard(db_config.config_lock);
-		extension_off = db_config.options.disabled_optimizers.count(OptimizerType::EXTENSION) > 0;
-	}
-	if (client_config.enable_optimizer && !extension_off) {
+	bool optimizer_off, extension_off;
+	if (!OptimizerWouldSkipRLS(context, optimizer_off, extension_off)) {
 		return;
 	}
 	// Refusing here rather than waiting for OnFinalizePrepare is what gives the clear error for the
@@ -186,11 +192,6 @@ RebindQueryInfo RLSTransactionState::OnFinalizePrepare(ClientContext &context, P
 
 bool RLSTransactionState::CanRequestRebind() {
 	return protecting_anything;
-}
-
-RebindQueryInfo RLSTransactionState::OnExecutePrepared(ClientContext &, PreparedStatementCallbackInfo &,
-                                                       RebindQueryInfo current_rebind) {
-	return protecting_anything ? RebindQueryInfo::ATTEMPT_TO_REBIND : current_rebind;
 }
 
 RebindQueryInfo RLSTransactionState::OnRebindPreparedStatement(ClientContext &, BindPreparedStatementCallbackInfo &,

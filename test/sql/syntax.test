@@ -178,7 +178,7 @@ Expected ROW LEVEL SECURITY
 statement error
 ALTER TABLE docs SET SCHEMA s;
 ----
-T_AlterObjectSchemaStmt
+syntax error at or near "SCHEMA"
 
 # Statement changes follow the transaction, like the function forms.
 statement ok

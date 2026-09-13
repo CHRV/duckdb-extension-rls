@@ -7,7 +7,7 @@
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
-#include "duckdb/main/extension_util.hpp"
+#include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "rls/principal.hpp"
@@ -38,8 +38,10 @@ static RLSTableKey ResolveKeyFromTableArgs(ClientContext &context, const vector<
 }
 
 static const ColumnList &GetTableColumns(ClientContext &context, const RLSTableKey &key) {
-	auto &entry = Catalog::GetEntry<TableCatalogEntry>(context, key.catalog, key.schema, key.table);
-	return entry.GetColumns();
+	auto entry = Catalog::GetEntry<TableCatalogEntry>(
+	    context, QualifiedName(Identifier(key.catalog), Identifier(key.schema), Identifier(key.table)),
+	    OnEntryNotFound::THROW_EXCEPTION);
+	return entry->GetColumns();
 }
 
 //! Every management function returns a single boolean row, so they share this state.
@@ -67,7 +69,7 @@ static void FinishAction(DataChunk &output) {
 	output.SetValue(0, 0, Value::BOOLEAN(true));
 }
 
-static void AddSuccessColumn(vector<LogicalType> &return_types, vector<string> &names) {
+static void AddSuccessColumn(vector<LogicalType> &return_types, vector<Identifier> &names) {
 	return_types.emplace_back(LogicalType::BOOLEAN);
 	names.emplace_back("success");
 }
@@ -81,7 +83,7 @@ struct RLSTableBindData : public TableFunctionData {
 };
 
 static unique_ptr<FunctionData> RLSTableBind(ClientContext &context, TableFunctionBindInput &input,
-                                             vector<LogicalType> &return_types, vector<string> &names) {
+                                             vector<LogicalType> &return_types, vector<Identifier> &names) {
 	auto result = make_uniq<RLSTableBindData>();
 	result->key = ResolveKeyFromTableArgs(context, input.inputs, 0);
 	AddSuccessColumn(return_types, names);
@@ -120,7 +122,7 @@ struct RLSCreatePolicyBindData : public TableFunctionData {
 };
 
 static unique_ptr<FunctionData> CreatePolicyBind(ClientContext &context, TableFunctionBindInput &input,
-                                                 vector<LogicalType> &return_types, vector<string> &names) {
+                                                 vector<LogicalType> &return_types, vector<Identifier> &names) {
 	auto result = make_uniq<RLSCreatePolicyBindData>();
 	if (input.inputs[0].IsNull() || input.inputs[2].IsNull()) {
 		throw BinderException("create_policy: policy name and USING expression must not be NULL");
@@ -135,9 +137,10 @@ static unique_ptr<FunctionData> CreatePolicyBind(ClientContext &context, TableFu
 	result->policy.using_expr = input.inputs[2].ToString();
 
 	for (auto &named : input.named_parameters) {
-		auto key = StringUtil::Lower(named.first);
+		auto key = StringUtil::Lower(named.first.GetIdentifierName());
 		if (named.second.IsNull()) {
-			throw BinderException("create_policy: named parameter '%s' must not be NULL", named.first);
+			throw BinderException("create_policy: named parameter '%s' must not be NULL",
+			                      named.first.GetIdentifierName());
 		}
 		if (key == "permissive") {
 			result->policy.permissive = BooleanValue::Get(named.second.DefaultCastAs(LogicalType::BOOLEAN));
@@ -187,7 +190,7 @@ struct RLSDropPolicyBindData : public TableFunctionData {
 };
 
 static unique_ptr<FunctionData> DropPolicyBind(ClientContext &context, TableFunctionBindInput &input,
-                                               vector<LogicalType> &return_types, vector<string> &names) {
+                                               vector<LogicalType> &return_types, vector<Identifier> &names) {
 	auto result = make_uniq<RLSDropPolicyBindData>();
 	if (input.inputs[0].IsNull()) {
 		throw BinderException("drop_policy: policy name must not be NULL");
@@ -217,7 +220,7 @@ static void DropPolicyFunc(ClientContext &context, TableFunctionInput &data, Dat
 
 //! CREATE POLICY: (name, table, using, with_check, permissive, command)
 static unique_ptr<FunctionData> CreatePolicyStatementBind(ClientContext &context, TableFunctionBindInput &input,
-                                                          vector<LogicalType> &return_types, vector<string> &names) {
+                                                          vector<LogicalType> &return_types, vector<Identifier> &names) {
 	auto result = make_uniq<RLSCreatePolicyBindData>();
 	result->policy.name = input.inputs[0].ToString();
 	result->key = ResolveRLSTableKey(context, input.inputs[1].ToString());
@@ -247,7 +250,7 @@ struct RLSSetEnabledBindData : public TableFunctionData {
 };
 
 static unique_ptr<FunctionData> SetEnabledStatementBind(ClientContext &context, TableFunctionBindInput &input,
-                                                        vector<LogicalType> &return_types, vector<string> &names) {
+                                                        vector<LogicalType> &return_types, vector<Identifier> &names) {
 	auto result = make_uniq<RLSSetEnabledBindData>();
 	result->key = ResolveRLSTableKey(context, input.inputs[0].ToString());
 	result->enabled = BooleanValue::Get(input.inputs[1]);
@@ -301,7 +304,7 @@ static void EmitRows(RLSListState &state, DataChunk &output) {
 }
 
 static unique_ptr<FunctionData> RLSTablesBind(ClientContext &, TableFunctionBindInput &,
-                                              vector<LogicalType> &return_types, vector<string> &names) {
+                                              vector<LogicalType> &return_types, vector<Identifier> &names) {
 	names = {"database_name", "schema_name", "table_name", "rls_enabled", "policy_count"};
 	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BOOLEAN,
 	                LogicalType::BIGINT};
@@ -323,7 +326,7 @@ static unique_ptr<GlobalTableFunctionState> RLSTablesInit(ClientContext &context
 }
 
 static unique_ptr<FunctionData> RLSPoliciesBind(ClientContext &, TableFunctionBindInput &,
-                                                vector<LogicalType> &return_types, vector<string> &names) {
+                                                vector<LogicalType> &return_types, vector<Identifier> &names) {
 	names = {"database_name", "schema_name",  "table_name", "policy_name",
 	         "permissive",    "command", "using_expression", "with_check_expression"};
 	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
@@ -376,18 +379,23 @@ static void RLSCheckGuardFunc(DataChunk &args, ExpressionState &, Vector &result
 	}
 
 	result.SetVectorType(VectorType::FLAT_VECTOR);
-	auto result_data = FlatVector::GetData<bool>(result);
+	auto result_data = FlatVector::GetDataMutable<bool>(result);
 	for (idx_t i = 0; i < args.size(); i++) {
 		result_data[i] = true;
 	}
-	FlatVector::Validity(result).SetAllValid(args.size());
+	FlatVector::ValidityMutable(result).SetAllValid(args.size());
 }
 
 static ScalarFunction GetRLSCheckGuardFunction() {
 	ScalarFunction guard("rls_check_guard", {LogicalType::BOOLEAN, LogicalType::VARCHAR}, LogicalType::BOOLEAN,
 	                     RLSCheckGuardFunc);
 	// Must not be folded away or hoisted out of the row loop: it exists for its side effect.
-	guard.stability = FunctionStability::VOLATILE;
+	guard.SetStability(FunctionStability::VOLATILE);
+	// A policy that evaluates to NULL is a violation, not a pass, so the guard has to be reached for
+	// a NULL argument too. Under the default handling the executor short-circuits NULL inputs to a
+	// NULL result without calling the function at all, and the filter would then silently drop the
+	// row instead of refusing the statement.
+	guard.SetNullHandling(FunctionNullHandling::SPECIAL_HANDLING);
 	return guard;
 }
 
@@ -395,7 +403,8 @@ unique_ptr<Expression> MakeRLSCheckGuard(unique_ptr<Expression> predicate, const
 	vector<unique_ptr<Expression>> arguments;
 	arguments.push_back(std::move(predicate));
 	arguments.push_back(make_uniq<BoundConstantExpression>(Value(table_name)));
-	return make_uniq<BoundFunctionExpression>(LogicalType::BOOLEAN, GetRLSCheckGuardFunction(), std::move(arguments),
+	// The return type now comes from the bound function itself rather than being passed alongside it.
+	return make_uniq<BoundFunctionExpression>(BoundScalarFunction(GetRLSCheckGuardFunction()), std::move(arguments),
 	                                          nullptr);
 }
 
@@ -449,8 +458,8 @@ static void RLSSealedSettingCallback(ClientContext &context, SetScope, Value &pa
 // Registration
 //===--------------------------------------------------------------------===//
 
-void RegisterRLSFunctions(DatabaseInstance &instance) {
-	auto &config = DBConfig::GetConfig(instance);
+void RegisterRLSFunctions(ExtensionLoader &loader) {
+	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
 	config.AddExtensionOption(RLS_USER_SETTING,
 	                          "Identity of the current user, returned by rls_current_user() and usable in RLS "
 	                          "policy expressions. Only consulted on a connection that has no identity bound "
@@ -467,13 +476,13 @@ void RegisterRLSFunctions(DatabaseInstance &instance) {
 	enable_set.AddFunction(TableFunction({LogicalType::VARCHAR}, EnableRLSFunc, RLSTableBind, RLSActionInit));
 	enable_set.AddFunction(
 	    TableFunction({LogicalType::VARCHAR, LogicalType::VARCHAR}, EnableRLSFunc, RLSTableBind, RLSActionInit));
-	ExtensionUtil::RegisterFunction(instance, enable_set);
+	loader.RegisterFunction(enable_set);
 
 	TableFunctionSet disable_set("disable_rls");
 	disable_set.AddFunction(TableFunction({LogicalType::VARCHAR}, DisableRLSFunc, RLSTableBind, RLSActionInit));
 	disable_set.AddFunction(
 	    TableFunction({LogicalType::VARCHAR, LogicalType::VARCHAR}, DisableRLSFunc, RLSTableBind, RLSActionInit));
-	ExtensionUtil::RegisterFunction(instance, disable_set);
+	loader.RegisterFunction(disable_set);
 
 	TableFunction create_policy({LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR}, CreatePolicyFunc,
 	                            CreatePolicyBind, RLSActionInit);
@@ -481,30 +490,30 @@ void RegisterRLSFunctions(DatabaseInstance &instance) {
 	create_policy.named_parameters["permissive"] = LogicalType::BOOLEAN;
 	create_policy.named_parameters["command"] = LogicalType::VARCHAR;
 	create_policy.named_parameters["with_check"] = LogicalType::VARCHAR;
-	ExtensionUtil::RegisterFunction(instance, create_policy);
+	loader.RegisterFunction(create_policy);
 
 	TableFunctionSet drop_set("drop_policy");
 	drop_set.AddFunction(
 	    TableFunction({LogicalType::VARCHAR, LogicalType::VARCHAR}, DropPolicyFunc, DropPolicyBind, RLSActionInit));
 	drop_set.AddFunction(TableFunction({LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR},
 	                                   DropPolicyFunc, DropPolicyBind, RLSActionInit));
-	ExtensionUtil::RegisterFunction(instance, drop_set);
+	loader.RegisterFunction(drop_set);
 
 	TableFunction rls_tables("rls_tables", {}, RLSListFunc, RLSTablesBind, RLSTablesInit);
-	ExtensionUtil::RegisterFunction(instance, rls_tables);
+	loader.RegisterFunction(rls_tables);
 
 	TableFunction rls_policies("rls_policies", {}, RLSListFunc, RLSPoliciesBind, RLSPoliciesInit);
-	ExtensionUtil::RegisterFunction(instance, rls_policies);
+	loader.RegisterFunction(rls_policies);
 
-	ExtensionUtil::RegisterFunction(instance, GetRLSCheckGuardFunction());
+	loader.RegisterFunction(GetRLSCheckGuardFunction());
 
 	ScalarFunction current_user("rls_current_user", {}, LogicalType::VARCHAR, RLSCurrentUserFunc);
 	// VOLATILE on purpose. A CONSISTENT function gets folded into a constant while the policy is
 	// bound, and the optimizer does not re-run for a cached prepared statement - so the plan would
 	// keep serving the identity that was active at PREPARE time to whoever executes it later.
 	// Staying volatile keeps the call in the plan and reads the setting at execution time.
-	current_user.stability = FunctionStability::VOLATILE;
-	ExtensionUtil::RegisterFunction(instance, current_user);
+	current_user.SetStability(FunctionStability::VOLATILE);
+	loader.RegisterFunction(current_user);
 }
 
 } // namespace duckdb

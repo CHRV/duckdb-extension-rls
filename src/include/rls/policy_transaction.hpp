@@ -48,8 +48,8 @@ public:
 	//! changes are invisible to the catalog version DuckDB watches to decide on a rebind. So while
 	//! any table is protected, a prepared statement is re-planned on execution rather than replayed.
 	bool CanRequestRebind() override;
-	RebindQueryInfo OnExecutePrepared(ClientContext &context, PreparedStatementCallbackInfo &info,
-	                                  RebindQueryInfo current_rebind) override;
+	//! DuckDB 2.0 folded OnExecutePrepared into this one: bind_execute.cpp asks every registered
+	//! state here, and nowhere else, whether executing a prepared statement should re-plan first.
 	RebindQueryInfo OnRebindPreparedStatement(ClientContext &context, BindPreparedStatementCallbackInfo &info,
 	                                          RebindQueryInfo current_rebind) override;
 

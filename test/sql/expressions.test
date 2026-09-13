@@ -70,7 +70,7 @@ statement ok
 CALL drop_policy('strings', 'emp');
 
 statement ok
-CALL create_policy('lists', 'emp', 'list_contains(tags, ''a'') AND len(list_filter(tags, x -> x = ''a'')) > 0');
+CALL create_policy('lists', 'emp', 'list_contains(tags, ''a'') AND len(list_filter(tags, lambda x: x = ''a'')) > 0');
 
 query I
 SELECT name FROM emp ORDER BY name;
@@ -139,7 +139,7 @@ Aggregate functions are not supported here
 statement error
 CALL create_policy('window', 'emp', 'row_number() OVER () = 1');
 ----
-Unimplemented expression class
+Window functions are not supported here
 
 statement error
 CALL create_policy('parameter', 'emp', 'dept = ?');

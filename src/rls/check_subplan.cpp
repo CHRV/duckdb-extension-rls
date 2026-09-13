@@ -74,12 +74,13 @@ static optional_ptr<unique_ptr<LogicalOperator>> FindScanSlot(unique_ptr<Logical
 }
 
 //! Points whatever the write reads from its old source at the columns republished for it.
-static void RemapToRepublished(Expression &expr, const vector<ColumnBinding> &source_bindings, idx_t republished) {
-	if (expr.type == ExpressionType::BOUND_COLUMN_REF) {
-		auto &binding = expr.Cast<BoundColumnRefExpression>().binding;
+static void RemapToRepublished(Expression &expr, const vector<ColumnBinding> &source_bindings,
+                               TableIndex republished) {
+	if (expr.GetExpressionType() == ExpressionType::BOUND_COLUMN_REF) {
+		auto &binding = expr.Cast<BoundColumnRefExpression>().BindingMutable();
 		for (idx_t i = 0; i < source_bindings.size(); i++) {
 			if (binding == source_bindings[i]) {
-				binding = ColumnBinding(republished, i);
+				binding = ColumnBinding(republished, ProjectionIndex(i));
 				break;
 			}
 		}
@@ -108,22 +109,15 @@ void GuardWriteSourceWithCheckSubplan(OptimizerExtensionInput &input, LogicalOpe
 	auto original_return_type = properties.return_type;
 	auto bound = binder->Bind(*parser.statements[0]);
 	properties.return_type = original_return_type;
-	bound.plan = FlattenDependentJoins::DecorrelateIndependent(*binder, std::move(bound.plan));
 
-	if (bound.plan->type != LogicalOperatorType::LOGICAL_PROJECTION || bound.plan->children.size() != 1 ||
-	    bound.plan->expressions.size() != 1) {
-		throw InternalException("RLS check sub-plan for table '%s' does not have the expected shape", table.name);
+	if (bound.plan->type != LogicalOperatorType::LOGICAL_PROJECTION || bound.plan->expressions.size() != 1) {
+		throw InternalException("RLS check sub-plan for table '%s' does not have the expected shape",
+		                        table.name.GetIdentifierName());
 	}
-	auto check_expression = std::move(bound.plan->expressions[0]);
-	if (check_expression->return_type.id() != LogicalTypeId::BOOLEAN) {
-		check_expression =
-		    BoundCastExpression::AddCastToType(input.context, std::move(check_expression), LogicalType::BOOLEAN);
-	}
-	auto body = std::move(bound.plan->children[0]);
 
-	auto slot = FindScanSlot(body, table);
+	auto slot = FindScanSlot(bound.plan, table);
 	if (!slot) {
-		throw InternalException("RLS check sub-plan for table '%s' lost its scan", table.name);
+		throw InternalException("RLS check sub-plan for table '%s' lost its scan", table.name.GetIdentifierName());
 	}
 	auto &get = (*slot)->Cast<LogicalGet>();
 	auto stand_in_index = get.table_index;
@@ -135,7 +129,7 @@ void GuardWriteSourceWithCheckSubplan(OptimizerExtensionInput &input, LogicalOpe
 
 	// The row being written stands in for the table: every column the check reads takes the value
 	// the row will hold, in the order the scan projected them. The write's own input rides along
-	// behind those, so the joins the subquery introduced cannot lose it.
+	// behind those.
 	vector<unique_ptr<Expression>> stand_in_list;
 	for (auto &column_id : get.GetColumnIds()) {
 		auto column_index = column_id.GetPrimaryIndex();
@@ -144,7 +138,7 @@ void GuardWriteSourceWithCheckSubplan(OptimizerExtensionInput &input, LogicalOpe
 			    "RLS policy on table '%s' checks column '%s', which this statement does not provide a new value "
 			    "for. Include the column in the statement, or scope the policy to the commands it can be checked "
 			    "for.",
-			    table.name, column_index < get.names.size() ? get.names[column_index] : "?");
+			    table.name.GetIdentifierName(), column_index < get.names.size() ? get.names[column_index] : "?");
 		}
 		stand_in_list.push_back(new_row[column_index]->Copy());
 	}
@@ -159,22 +153,34 @@ void GuardWriteSourceWithCheckSubplan(OptimizerExtensionInput &input, LogicalOpe
 	stand_in->EstimateCardinality(input.context);
 	*slot = std::move(stand_in);
 
-	// The check result, then the write's input again.
-	vector<unique_ptr<Expression>> checked_list;
-	checked_list.push_back(std::move(check_expression));
+	// The columns the write needs back are selected by the sub-plan itself rather than plumbed
+	// around it. Flattening a correlated subquery rebuilds everything between the scan and the
+	// select list into joins over a duplicate-eliminated key, and anything not named in that list
+	// is dropped on the way up; asking for these columns here is what carries them through.
 	for (idx_t i = 0; i < source_bindings.size(); i++) {
-		checked_list.push_back(
-		    make_uniq<BoundColumnRefExpression>(source_types[i], ColumnBinding(stand_in_index, new_row_width + i)));
+		bound.plan->expressions.push_back(make_uniq<BoundColumnRefExpression>(
+		    source_types[i], ColumnBinding(stand_in_index, ProjectionIndex(new_row_width + i))));
 	}
-	auto checked_index = input.optimizer.binder.GenerateTableIndex();
-	auto checked = make_uniq<LogicalProjection>(checked_index, std::move(checked_list));
-	checked->children.push_back(std::move(body));
-	checked->ResolveOperatorTypes();
-	checked->EstimateCardinality(input.context);
+	bound.plan->ResolveOperatorTypes();
 
-	auto guard = MakeRLSCheckGuard(
-	    make_uniq<BoundColumnRefExpression>(LogicalType::BOOLEAN, ColumnBinding(checked_index, 0)), table.name);
-	auto filter = make_uniq<LogicalFilter>(std::move(guard));
+	// The binder leaves correlated subqueries as dependent joins for the planner to flatten, and
+	// the planner has already run. Flatten them here, exactly as Planner::CreatePlan does - and
+	// only now, with the row being written already standing in for the table.
+	auto checked = FlattenDependentJoins::DecorrelateIndependent(*binder, std::move(bound.plan));
+	checked->ResolveOperatorTypes();
+	auto checked_bindings = checked->GetColumnBindings();
+	if (checked_bindings.size() < source_bindings.size() + 1 || checked->types.size() < source_bindings.size() + 1) {
+		throw InternalException("RLS check sub-plan for table '%s' produced %llu columns, expected %llu",
+		                        table.name.GetIdentifierName(), (uint64_t)checked_bindings.size(),
+		                        (uint64_t)(source_bindings.size() + 1));
+	}
+
+	unique_ptr<Expression> check_value =
+	    make_uniq<BoundColumnRefExpression>(checked->types[0], checked_bindings[0]);
+	if (check_value->GetReturnType().id() != LogicalTypeId::BOOLEAN) {
+		check_value = BoundCastExpression::AddCastToType(input.context, std::move(check_value), LogicalType::BOOLEAN);
+	}
+	auto filter = make_uniq<LogicalFilter>(MakeRLSCheckGuard(std::move(check_value), table.name.GetIdentifierName()));
 	filter->children.push_back(std::move(checked));
 	filter->ResolveOperatorTypes();
 	filter->EstimateCardinality(input.context);
@@ -183,8 +189,7 @@ void GuardWriteSourceWithCheckSubplan(OptimizerExtensionInput &input, LogicalOpe
 	auto republished_index = input.optimizer.binder.GenerateTableIndex();
 	vector<unique_ptr<Expression>> republished_list;
 	for (idx_t i = 0; i < source_bindings.size(); i++) {
-		republished_list.push_back(
-		    make_uniq<BoundColumnRefExpression>(source_types[i], ColumnBinding(checked_index, 1 + i)));
+		republished_list.push_back(make_uniq<BoundColumnRefExpression>(source_types[i], checked_bindings[1 + i]));
 	}
 	auto republished = make_uniq<LogicalProjection>(republished_index, std::move(republished_list));
 	republished->children.push_back(std::move(filter));

@@ -2,6 +2,10 @@
 
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/database.hpp"
+
+namespace duckdb {
+class ExtensionLoader;
+}
 #include "duckdb/planner/expression.hpp"
 
 namespace duckdb {
@@ -27,6 +31,6 @@ TableFunction GetRLSSetEnabledStatementFunction();
 
 //! Registers the policy management functions (enable_rls, disable_rls, create_policy, drop_policy),
 //! the introspection functions (rls_tables, rls_policies) and rls_current_user().
-void RegisterRLSFunctions(DatabaseInstance &instance);
+void RegisterRLSFunctions(ExtensionLoader &loader);
 
 } // namespace duckdb

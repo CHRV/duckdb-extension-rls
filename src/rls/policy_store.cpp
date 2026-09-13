@@ -146,9 +146,9 @@ vector<pair<RLSTableKey, RLSTableState>> RLSPolicyStore::List() {
 
 RLSTableKey RLSTableKeyFor(const TableCatalogEntry &entry) {
 	RLSTableKey key;
-	key.catalog = entry.ParentCatalog().GetName();
-	key.schema = entry.ParentSchema().name;
-	key.table = entry.name;
+	key.catalog = entry.ParentCatalog().GetName().GetIdentifierName();
+	key.schema = entry.ParentSchema().name.GetIdentifierName();
+	key.table = entry.name.GetIdentifierName();
 	return key;
 }
 
@@ -156,8 +156,8 @@ static RLSTableKey ResolveFromQualifiedName(ClientContext &context, QualifiedNam
 	// Route through the catalog so that the search path, the default database and the actual
 	// casing are all resolved the same way a plain SELECT would resolve them. This both rejects
 	// tables that do not exist and produces a key that the optimizer can match exactly.
-	auto &entry = Catalog::GetEntry<TableCatalogEntry>(context, name.catalog, name.schema, name.name);
-	return RLSTableKeyFor(entry);
+	auto entry = Catalog::GetEntry<TableCatalogEntry>(context, std::move(name), OnEntryNotFound::THROW_EXCEPTION);
+	return RLSTableKeyFor(*entry);
 }
 
 RLSTableKey ResolveRLSTableKey(ClientContext &context, const string &qualified_name) {
@@ -165,16 +165,17 @@ RLSTableKey ResolveRLSTableKey(ClientContext &context, const string &qualified_n
 }
 
 RLSTableKey ResolveRLSTableKey(ClientContext &context, const string &schema, const string &table) {
-	QualifiedName name;
-	name.catalog = INVALID_CATALOG;
-	name.schema = schema;
-	name.name = table;
+	QualifiedName name(Identifier(INVALID_CATALOG), Identifier(schema), Identifier(table));
 	return ResolveFromQualifiedName(context, std::move(name));
 }
 
 BoundRLSExpression BindRLSExpression(ClientContext &context, const string &expression, const string &table_alias,
                                      const ColumnList &columns, bool allow_subqueries) {
-	auto column_names = columns.GetColumnNames();
+	// ColumnList still hands back plain strings; the bind context now speaks Identifier.
+	vector<Identifier> column_names;
+	for (auto &name : columns.GetColumnNames()) {
+		column_names.emplace_back(name);
+	}
 	auto column_types = columns.GetColumnTypes();
 	auto parsed = Parser::ParseExpressionList(expression, context.GetParserOptions());
 	if (parsed.size() != 1) {
@@ -187,7 +188,8 @@ BoundRLSExpression BindRLSExpression(ClientContext &context, const string &expre
 	// every column it resolves to bound_column_ids, which is what we hand back to the caller.
 	auto binder = Binder::CreateBinder(context);
 	vector<ColumnIndex> bound_column_ids;
-	binder->bind_context.AddBaseTable(0, table_alias, column_names, column_types, bound_column_ids, table_alias);
+	binder->bind_context.AddBaseTable(TableIndex(0), Identifier(table_alias), column_names, column_types,
+	                                  bound_column_ids, Identifier(table_alias));
 	ExpressionBinder expression_binder(*binder, context);
 
 	auto bound = expression_binder.Bind(parsed[0]);
@@ -201,7 +203,7 @@ BoundRLSExpression BindRLSExpression(ClientContext &context, const string &expre
 		    "allowed in a policy's USING expression, where they decide row visibility.",
 		    expression);
 	}
-	if (bound->return_type.id() != LogicalTypeId::BOOLEAN) {
+	if (bound->GetReturnType().id() != LogicalTypeId::BOOLEAN) {
 		// Throws a clear error when the expression cannot be a predicate at all (e.g. a bare string).
 		bound = BoundCastExpression::AddCastToType(context, std::move(bound), LogicalType::BOOLEAN);
 	}

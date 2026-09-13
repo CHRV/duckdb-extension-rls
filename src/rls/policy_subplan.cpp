@@ -62,7 +62,7 @@ static string RenderSelectList(LogicalGet &get) {
 		if (index == COLUMN_IDENTIFIER_ROW_ID) {
 			select_list += "rowid";
 		} else if (index < get.names.size()) {
-			select_list += KeywordHelper::WriteOptionallyQuoted(get.names[index]);
+			select_list += KeywordHelper::WriteOptionallyQuoted(get.names[index].GetIdentifierName());
 		} else {
 			// A virtual column with no name to select. Refusing beats emitting a scan whose
 			// columns do not line up with what the rest of the plan expects.
@@ -77,9 +77,9 @@ static string RenderSelectList(LogicalGet &get) {
 }
 
 string RLSQualifiedTableName(TableCatalogEntry &table) {
-	return KeywordHelper::WriteOptionallyQuoted(table.ParentCatalog().GetName()) + "." +
-	       KeywordHelper::WriteOptionallyQuoted(table.ParentSchema().name) + "." +
-	       KeywordHelper::WriteOptionallyQuoted(table.name);
+	return KeywordHelper::WriteOptionallyQuoted(table.ParentCatalog().GetName().GetIdentifierName()) + "." +
+	       KeywordHelper::WriteOptionallyQuoted(table.ParentSchema().name.GetIdentifierName()) + "." +
+	       KeywordHelper::WriteOptionallyQuoted(table.name.GetIdentifierName());
 }
 
 void ReplaceScanWithPolicySubplan(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan, LogicalGet &get,

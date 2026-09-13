@@ -30,6 +30,12 @@ struct NewRowLayout {
 	vector<unique_ptr<Expression>> values;
 };
 
+//! The binder hands an insert one child column per physical table column, in physical order: a
+//! column the statement leaves out is projected as its DEFAULT expression rather than filled in by
+//! the write. So every value the row will hold is already sitting in the child, evaluated exactly
+//! once, and reading it there is what lets the check see the row that actually gets stored -
+//! DEFAULTs included, even volatile ones, since the guard and the write read the same computed
+//! value rather than each evaluating the expression.
 static NewRowLayout LayoutForInsert(LogicalInsert &insert, LogicalOperator &child) {
 	NewRowLayout layout;
 	auto &columns = insert.table.GetColumns();
@@ -37,19 +43,14 @@ static NewRowLayout LayoutForInsert(LogicalInsert &insert, LogicalOperator &chil
 
 	auto bindings = child.GetColumnBindings();
 	for (auto &column : columns.Physical()) {
-		auto physical = column.Physical();
-		// An empty column_index_map is how the binder signals "all columns, by position".
-		idx_t child_index =
-		    insert.column_index_map.empty() ? physical.index : insert.column_index_map[physical];
-
-		if (child_index != DConstants::INVALID_INDEX && child_index < bindings.size()) {
-			layout.values[column.Logical().index] =
-			    make_uniq<BoundColumnRefExpression>(child.types[child_index], bindings[child_index]);
-		} else if (physical.index < insert.bound_defaults.size()) {
-			// Columns the statement leaves out take their DEFAULT, which is the value the row will
-			// actually hold, so that is what the check has to see.
-			layout.values[column.Logical().index] = insert.bound_defaults[physical.index]->Copy();
+		auto child_index = column.Physical().index;
+		if (child_index >= bindings.size()) {
+			// Not the shape the binder builds. The column is left unset, and the check refuses the
+			// statement rather than run against a row it cannot see in full.
+			continue;
 		}
+		layout.values[column.Logical().index] =
+		    make_uniq<BoundColumnRefExpression>(child.types[child_index], bindings[child_index]);
 	}
 	return layout;
 }
@@ -70,7 +71,7 @@ static NewRowLayout LayoutForUpdate(LogicalUpdate &update) {
 		auto physical = update.columns[i];
 		auto logical = columns.GetColumn(physical).Logical().index;
 		auto &expression = *update.expressions[i];
-		if (expression.type == ExpressionType::VALUE_DEFAULT) {
+		if (expression.GetExpressionType() == ExpressionType::VALUE_DEFAULT) {
 			if (physical.index < update.bound_defaults.size()) {
 				layout.values[logical] = update.bound_defaults[physical.index]->Copy();
 			}
@@ -134,10 +135,10 @@ static bool CompleteUpdateRow(LogicalUpdate &update) {
 	// already references sits before that point, so those bindings are left alone.
 	idx_t insert_at = 0;
 	for (auto &expression : update.expressions) {
-		if (expression->type != ExpressionType::BOUND_COLUMN_REF) {
+		if (expression->GetExpressionType() != ExpressionType::BOUND_COLUMN_REF) {
 			continue;
 		}
-		auto &binding = expression->Cast<BoundColumnRefExpression>().binding;
+		auto &binding = expression->Cast<BoundColumnRefExpression>().BindingMutable();
 		if (binding.table_index == proj.table_index) {
 			insert_at = MaxValue<idx_t>(insert_at, binding.column_index + 1);
 		}
@@ -149,10 +150,10 @@ static bool CompleteUpdateRow(LogicalUpdate &update) {
 		}
 		auto position = EnsureScanProjectsColumn(*get, column.Logical().index);
 		update.expressions.push_back(
-		    make_uniq<BoundColumnRefExpression>(column.Type(), ColumnBinding(proj.table_index, insert_at)));
+		    make_uniq<BoundColumnRefExpression>(column.Type(), ColumnBinding(proj.table_index, ProjectionIndex(insert_at))));
 		proj.expressions.insert(
 		    proj.expressions.begin() + NumericCast<int64_t>(insert_at),
-		    make_uniq<BoundColumnRefExpression>(column.Type(), ColumnBinding(get->table_index, position)));
+		    make_uniq<BoundColumnRefExpression>(column.Type(), ColumnBinding(get->table_index, ProjectionIndex(position))));
 		update.columns.push_back(column.Physical());
 		insert_at++;
 	}
@@ -169,12 +170,12 @@ static bool CompleteUpdateRow(LogicalUpdate &update) {
 //! produces that column's new value.
 static void RewireOntoNewRow(unique_ptr<Expression> &expr, const vector<idx_t> &referenced_columns,
                              const NewRowLayout &layout, TableCatalogEntry &table, const string &policy_name) {
-	if (expr->type == ExpressionType::BOUND_COLUMN_REF) {
+	if (expr->GetExpressionType() == ExpressionType::BOUND_COLUMN_REF) {
 		auto &col_ref = expr->Cast<BoundColumnRefExpression>();
-		if (col_ref.binding.column_index >= referenced_columns.size()) {
+		if (col_ref.BindingMutable().column_index >= referenced_columns.size()) {
 			throw InternalException("RLS check expression references an unmapped column binding");
 		}
-		auto logical_index = referenced_columns[col_ref.binding.column_index];
+		auto logical_index = referenced_columns[col_ref.BindingMutable().column_index];
 		auto &column = table.GetColumns().GetColumn(LogicalIndex(logical_index));
 		if (logical_index >= layout.values.size() || !layout.values[logical_index]) {
 			// Refusing is the safe answer: evaluating the check without this column would silently
@@ -183,16 +184,7 @@ static void RewireOntoNewRow(unique_ptr<Expression> &expr, const vector<idx_t> &
 			    "RLS policy '%s' on table '%s' checks column '%s', which this statement does not "
 			    "provide a new value for. Include the column in the statement, or scope the policy "
 			    "to the commands it can be checked for.",
-			    policy_name, table.name, column.Name());
-		}
-		// A volatile DEFAULT is evaluated once here and again by the write, so the value the check
-		// approved is not the value that gets stored. Refusing is the only honest answer.
-		if (layout.values[logical_index]->IsVolatile()) {
-			throw NotImplementedException(
-			    "RLS policy '%s' on table '%s' checks column '%s', whose value comes from a volatile DEFAULT "
-			    "expression. The check and the write would each evaluate it, so the row that ends up stored "
-			    "is not the row that was checked. Give the column an explicit value in the statement.",
-			    policy_name, table.name, column.Name());
+			    policy_name, table.name.GetIdentifierName(), column.Name());
 		}
 		expr = layout.values[logical_index]->Copy();
 		return;
@@ -231,7 +223,7 @@ static unique_ptr<Expression> BuildCheckPredicate(ClientContext &context, const 
 		// that a policy cannot be used to write rows it would then hide. A subquery in either one
 		// never reaches here - CheckNeedsSubplan routes the whole predicate to the binder instead.
 		auto &expression = policy.check_expr.empty() ? policy.using_expr : policy.check_expr;
-		auto bound = BindRLSExpression(context, expression, table.name, table.GetColumns());
+		auto bound = BindRLSExpression(context, expression, table.name.GetIdentifierName(), table.GetColumns());
 		RewireOntoNewRow(bound.expression, bound.referenced_columns, layout, table, policy.name);
 
 		if (policy.permissive) {
@@ -274,7 +266,7 @@ static bool UpdateNeedsCheck(ClientContext &context, const RLSTableState &state,
 		if (!policy.check_expr.empty()) {
 			return true;
 		}
-		auto bound = BindRLSExpression(context, policy.using_expr, table.name, columns, true);
+		auto bound = BindRLSExpression(context, policy.using_expr, table.name.GetIdentifierName(), columns, true);
 		for (auto referenced : bound.referenced_columns) {
 			if (assigned.count(referenced) > 0) {
 				return true;
@@ -293,7 +285,7 @@ static unordered_set<idx_t> ColumnsTheChecksRead(ClientContext &context, const R
 			continue;
 		}
 		auto &expression = policy.check_expr.empty() ? policy.using_expr : policy.check_expr;
-		auto bound = BindRLSExpression(context, expression, table.name, table.GetColumns(), true);
+		auto bound = BindRLSExpression(context, expression, table.name.GetIdentifierName(), table.GetColumns(), true);
 		for (auto column : bound.referenced_columns) {
 			checked.insert(column);
 		}
@@ -325,7 +317,7 @@ static bool UpdateCarriesCheckedColumns(ClientContext &context, const RLSTableSt
 //! filter that passes every row, so the write operator's input shape is untouched.
 static void GuardWriteSource(ClientContext &context, LogicalOperator &write, TableCatalogEntry &table,
                              unique_ptr<Expression> predicate) {
-	auto guard = MakeRLSCheckGuard(std::move(predicate), table.name);
+	auto guard = MakeRLSCheckGuard(std::move(predicate), table.name.GetIdentifierName());
 	auto filter = make_uniq<LogicalFilter>(std::move(guard));
 	filter->children.emplace_back(std::move(write.children[0]));
 	filter->ResolveOperatorTypes();
@@ -351,13 +343,13 @@ void ApplyRLSWriteChecks(OptimizerExtensionInput &input, unique_ptr<LogicalOpera
 			// been visible, and the new row it forms is not the tuple the check was built for. The
 			// parser turns INSERT OR REPLACE into the same thing. Neither can be enforced, so
 			// neither is allowed to run.
-			if (is_insert && plan->Cast<LogicalInsert>().action_type == OnConflictAction::UPDATE) {
+			if (is_insert && plan->Cast<LogicalInsert>().on_conflict_info.action_type == OnConflictAction::UPDATE) {
 				throw NotImplementedException(
 				    "INSERT ... ON CONFLICT DO UPDATE, and the INSERT OR REPLACE it also backs, modify the "
 				    "conflicting row inside the insert itself, where row-level security on table '%s' can be "
 				    "applied neither as a filter nor as a check. Use a plain INSERT, an UPDATE, or ON CONFLICT "
 				    "DO NOTHING.",
-				    table.name);
+				    table.name.GetIdentifierName());
 			}
 			if (is_insert || UpdateNeedsCheck(input.context, state, table, plan->Cast<LogicalUpdate>())) {
 				if (!is_insert) {

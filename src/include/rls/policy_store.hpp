@@ -94,6 +94,15 @@ public:
 		return ObjectType();
 	}
 
+	//! An invalid index means "never evict me". DuckDB 2.0 turned the object cache into an LRU with
+	//! a memory budget, and this entry is not a cache: evicting it would not cost a recomputation,
+	//! it would drop every policy in the database. RLSPolicyStore::Get would then hand back a fresh
+	//! empty store, TryGetEnabledState would report every table unprotected, and enforcement would
+	//! silently stop. Opting out is what keeps the store authoritative.
+	optional_idx GetEstimatedCacheMemory() const override {
+		return optional_idx();
+	}
+
 	static RLSPolicyStore &Get(ClientContext &context);
 	static RLSPolicyStore &Get(DatabaseInstance &db);
 

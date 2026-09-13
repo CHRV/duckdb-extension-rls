@@ -60,12 +60,23 @@ The same objects are reachable through functions, which cover removal and intros
 | `SELECT * FROM rls_policies()` | Every policy, with its expression and options |
 | `SELECT rls_current_user()` | The current identity, i.e. the `rls_user` setting |
 
-Each statement of the syntax above has to be sent as its own query. DuckDB only hands a statement
-to a parser extension after its own grammar has failed on the whole query string, and the helper it
-uses to split a multi-statement string at that point mis-slices it, so
-`CREATE POLICY ...; SELECT ...` in a single call fails with a spurious syntax error. Every client
-driver sends one statement per call; it is `duckdb -c "a; b"` and hand-assembled multi-statement
-strings that are affected.
+The two statements reach the extension by different routes, which is visible in one place only.
+`CREATE POLICY` arrives through the ordinary parser extension: DuckDB's own grammar fails on it,
+hands the remaining tokens over, and the extension reports how many it consumed - so it composes
+with other statements in one string. `ALTER TABLE ... ROW LEVEL SECURITY` cannot go that way,
+because DuckDB's grammar accepts `ALTER TABLE` and fails partway through, leaving nothing usable to
+hand over. It arrives instead through a *parser override*, which is offered the whole query string
+before parsing begins and either claims all of it or declines. So that statement has to be sent as
+its own query; `ALTER TABLE docs ENABLE ROW LEVEL SECURITY; SELECT 1` is a syntax error. Every
+client driver sends one statement per call, so this affects `duckdb -c "a; b"` and hand-assembled
+multi-statement strings.
+
+Parser overrides are off unless a database opts in, so loading the extension sets
+`allow_parser_override_extension = STRICT` globally. The override declines every query that is not
+this one statement, which leaves it to be parsed normally; `STRICT` rather than `FALLBACK` because
+only `STRICT` surfaces the error the override reports for a statement it has claimed and found
+malformed - `ALTER TABLE docs ENABLE ROW SECURITY` says what the spelling should have been instead
+of pointing at `ENABLE`.
 
 Table references accept `tbl`, `schema.tbl` and `db.schema.tbl`; they are resolved through the
 catalog, so a table that does not exist is an error rather than a silent registration. Policies are
@@ -196,9 +207,11 @@ It is **deny by default**:
 - RLS enabled with no policy covering `INSERT` rejects every insert.
 
 Policies live in the `DatabaseInstance` object cache, not in SQL tables, so no query can read or
-rewrite them - the management functions are the only way in. Changes follow the surrounding
-transaction: a transaction sees its own policy changes immediately, `COMMIT` publishes them and
-`ROLLBACK` discards them.
+rewrite them - the management functions are the only way in. That cache evicts by least-recent use
+once entries report a memory size, and an evicted policy store is a table that silently stops being
+protected, so the store reports no size at all and is never a candidate. Changes follow the
+surrounding transaction: a transaction sees its own policy changes immediately, `COMMIT` publishes
+them and `ROLLBACK` discards them.
 
 ## What is covered
 
@@ -218,8 +231,8 @@ transaction: a transaction sees its own policy changes immediately, `COMMIT` pub
 | `syntax.test` | CREATE POLICY / ALTER TABLE statement forms |
 | `write_check.test` | WITH CHECK on INSERT and UPDATE |
 | `expressions.test` | What a policy expression may contain |
-| `subqueries.test` | Subqueries in USING, including correlated and nested RLS |
-| `enforcement.test` | RETURNING, ON CONFLICT, per-scan commands, optimizer settings, PREPARE |
+| `subqueries.test` | Subqueries in USING and in WITH CHECK, including correlated and nested RLS |
+| `enforcement.test` | RETURNING, MERGE INTO / ON CONFLICT, per-scan commands, optimizer settings, PREPARE |
 | `principal.test` | The `rls_user` fallback, sealing, and that SQL cannot bind or forge a principal |
 | `write_visibility.test` | A row the `SELECT` policies hide cannot be updated, deleted or returned |
 
@@ -243,14 +256,18 @@ not arise at all: the rows reaching the write already passed the read filter bui
 policies, so if the statement assigns none of the columns those policies read, the new row is
 allowed for the same reason the old one was and nothing is evaluated.
 
-Three shapes cannot be enforced and are refused rather than allowed through:
+A column the statement leaves out is not a problem: DuckDB evaluates a `DEFAULT` in the plan that
+feeds the write rather than in the write itself, so the check reads the same computed value the row
+will hold - a volatile one, `nextval()` included, among them.
 
-- `INSERT ... ON CONFLICT DO UPDATE`, and the `INSERT OR REPLACE` that is built on it. The
-  conflicting row is modified inside the insert operator, against the table directly: no scan for
-  the filter to sit on, and a tuple the check was not built for. `DO NOTHING` is fine - it writes
-  nothing, and the rows it does insert are checked.
-- A column whose new value comes from a **volatile** `DEFAULT` that a policy reads. The check and
-  the write would each evaluate it, so the row that gets stored is not the row that was checked.
+Two shapes cannot be enforced and are refused rather than allowed through:
+
+- **`MERGE INTO`, and both forms of `INSERT ... ON CONFLICT`,** which DuckDB plans as one. A merge
+  decides per source row whether to insert, update or delete and carries all three out inside one
+  operator against the table directly: no scan for the filter to sit on, and no single new-row
+  layout to check. `INSERT OR REPLACE` stays an insert operator carrying a conflict action of its
+  own and is refused on the same grounds. Only the merge's own target counts - a merge into a table
+  with no policies is an ordinary statement, and the tables it reads are filtered like any other.
 - A policy over a **generated column**, refused when the policy is declared. Such a column is
   computed above the scan and stored nowhere, so neither the filter nor the check can reach it.
 
@@ -344,10 +361,10 @@ subquery are refused when the policy is declared - as they are in PostgreSQL.
   connection that may bypass pays neither the rebind nor the enforcement.
 - **A data-modifying operator this build does not know is refused, not enforced.** DuckDB reserves
   `LogicalOperatorType` `[100, 124]` for data modification and this build handles `INSERT`,
-  `DELETE` and `UPDATE`. Anything else landing there in a later DuckDB - `MERGE INTO` is the one on
-  its way - writes rows through a path with no `WITH CHECK` behind it, so the query fails rather
-  than running unchecked. There is no way to exercise this on DuckDB v1.3.2, which has no such
-  operator; it is a tripwire for the version that does.
+  `DELETE`, `UPDATE` and `MERGE INTO`. Anything else landing there in a later DuckDB writes rows
+  through a path with no `WITH CHECK` behind it, so the query fails rather than running unchecked.
+  Nothing in this build reaches that branch; it is a tripwire for the version that adds one, and
+  `MERGE INTO` is what it caught when it arrived.
 
 ## Running the tests
 
