@@ -93,9 +93,10 @@ bob
 statement ok
 CALL drop_policy('between_in_null', 'emp');
 
-# Session state reaches the expression through rls_current_user() and getvariable().
+# Session state reaches the expression through whatever the application put it in. The extension
+# supplies none of it: getvariable() is DuckDB's own.
 statement ok
-CALL create_policy('session', 'emp', 'name = rls_current_user() OR dept = CAST(getvariable(''dept'') AS INTEGER)');
+CALL create_policy('session', 'emp', 'name = getvariable(''app_user'') OR dept = CAST(getvariable(''dept'') AS INTEGER)');
 
 query I
 SELECT count(*) FROM emp;
@@ -103,7 +104,7 @@ SELECT count(*) FROM emp;
 0
 
 statement ok
-SET rls_user = 'carl';
+SET VARIABLE app_user = 'carl';
 
 statement ok
 SET VARIABLE dept = '10';

@@ -17,10 +17,10 @@ statement ok
 CREATE POLICY readable ON docs FOR SELECT USING (true);
 
 statement ok
-CREATE POLICY own_updates ON docs FOR UPDATE USING (owner = rls_current_user());
+CREATE POLICY own_updates ON docs FOR UPDATE USING (owner = getvariable('app_user'));
 
 statement ok
-SET rls_user = 'alice';
+SET VARIABLE app_user = 'alice';
 
 # RETURNING wraps the write in a projection. The policies have to be chosen for the write operator
 # underneath it, not for whatever the plan happens to be rooted at.
@@ -50,7 +50,7 @@ UPDATE docs SET title = 'mine' WHERE owner = 'alice' RETURNING id, title;
 1	mine
 
 statement ok
-CREATE POLICY own_deletes ON docs FOR DELETE USING (owner = rls_current_user());
+CREATE POLICY own_deletes ON docs FOR DELETE USING (owner = getvariable('app_user'));
 
 query I
 DELETE FROM docs WHERE owner = 'bob' RETURNING id;
@@ -85,7 +85,7 @@ statement ok
 ALTER TABLE targets ENABLE ROW LEVEL SECURITY;
 
 statement ok
-CREATE POLICY own ON targets USING (owner = rls_current_user());
+CREATE POLICY own ON targets USING (owner = getvariable('app_user'));
 
 query I
 UPDATE targets SET title = 'y' WHERE id IN (SELECT id FROM allowed);
@@ -124,7 +124,7 @@ statement ok
 ALTER TABLE keyed ENABLE ROW LEVEL SECURITY;
 
 statement ok
-CREATE POLICY own ON keyed USING (owner = rls_current_user()) WITH CHECK (owner = rls_current_user());
+CREATE POLICY own ON keyed USING (owner = getvariable('app_user')) WITH CHECK (owner = getvariable('app_user'));
 
 statement error
 INSERT INTO keyed VALUES (2, 'alice', 'pwned') ON CONFLICT (id) DO UPDATE SET title = excluded.title;
@@ -222,7 +222,7 @@ SELECT count(*) FROM keyed;
 row-level security
 
 statement ok con1
-SET rls_user = 'alice';
+SET VARIABLE app_user = 'alice';
 
 query I con1
 SELECT count(*) FROM keyed;
@@ -253,7 +253,7 @@ EXECUTE p;
 0
 
 statement ok
-CREATE POLICY own ON later USING (owner = rls_current_user());
+CREATE POLICY own ON later USING (owner = getvariable('app_user'));
 
 query I
 EXECUTE p;

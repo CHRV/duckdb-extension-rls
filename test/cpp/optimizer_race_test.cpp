@@ -2,16 +2,14 @@
 // refuses a query that starts that way, but `disabled_optimizers` is a DBConfig setting - shared by
 // every connection - and a check at query start is a precondition, not an invariant: another
 // connection can switch extension optimizers off in the window between that check and this
-// statement being optimized. Nothing about that connection needs to be privileged. The setting is
-// plain DuckDB, reachable by anyone who can send SQL, including a sealed connection with no
-// capabilities at all.
+// statement being optimized. Nothing about that connection needs to be privileged: the setting is
+// plain DuckDB, reachable by anyone who can send SQL.
 //
 //     make test_race
 //
 // Before the post-hoc check in OnFinalizePrepare this leaked roughly a quarter of all queries.
 
 #include "duckdb.hpp"
-#include "rls/principal.hpp"
 
 #include <atomic>
 #include <cstdio>
@@ -30,13 +28,19 @@ int main() {
 	setup.Query("CREATE TABLE t (id INTEGER, owner VARCHAR)");
 	setup.Query("INSERT INTO t SELECT i, CASE WHEN i % 2 = 0 THEN 'alice' ELSE 'bob' END FROM range(20000) s(i)");
 	setup.Query("CALL enable_rls('t')");
-	setup.Query("CALL create_policy('p', 't', 'owner = rls_current_user()')");
-	RLSSeal(*db.instance);
+	setup.Query("CALL create_policy('p', 't', 'owner = getvariable(''app_user'')')");
+
+	// The policy reads this, and it has to be in place before the attacker starts: while extension
+	// optimizers are off, the guard refuses every statement this connection sends, this one
+	// included.
+	Connection alice(db);
+	alice.Query("SET VARIABLE app_user = 'alice'");
 
 	std::atomic<bool> stop {false};
 	std::atomic<int> leaked {0}, filtered {0}, refused {0};
 
-	// A sealed connection with no principal: no identity, no administration, no bypass.
+	// An ordinary connection that never asks to bypass anything: all it does is switch extension
+	// optimizers off database-wide, which needs no privilege at all - the setting is plain DuckDB.
 	std::thread attacker([&]() {
 		Connection attack(db);
 		while (!stop) {
@@ -45,8 +49,6 @@ int main() {
 	});
 
 	std::thread victim([&]() {
-		Connection alice(db);
-		RLSBindPrincipal(*alice.context, RLSPrincipal {"alice", false, false});
 		for (int i = 0; i < QUERIES; i++) {
 			auto result = alice.Query("SELECT count(*) FROM t");
 			if (result->HasError()) {

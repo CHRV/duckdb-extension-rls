@@ -20,10 +20,10 @@ SELECT count(*) FROM docs;
 0
 
 statement ok
-CREATE POLICY own_rows ON docs FOR ALL USING (owner = rls_current_user());
+CREATE POLICY own_rows ON docs FOR ALL USING (owner = getvariable('app_user'));
 
 statement ok
-SET rls_user = 'alice';
+SET VARIABLE app_user = 'alice';
 
 query I
 SELECT id FROM docs ORDER BY id;
@@ -44,7 +44,7 @@ query IIII
 SELECT policy_name, permissive, command, using_expression FROM rls_policies() ORDER BY policy_name;
 ----
 only_10	false	ALL	dept = 10
-own_rows	true	ALL	owner = rls_current_user()
+own_rows	true	ALL	owner = getvariable('app_user')
 
 statement ok
 ALTER TABLE docs DISABLE ROW LEVEL SECURITY;

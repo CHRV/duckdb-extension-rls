@@ -20,12 +20,12 @@ CREATE TABLE docs (id INTEGER, owner VARCHAR, title VARCHAR);
 INSERT INTO docs VALUES (1, 'alice', 'a1'), (2, 'bob', 'b1'), (3, 'alice', 'a2');
 
 CALL enable_rls('docs');
-CALL create_policy('own_rows', 'docs', 'owner = rls_current_user()');
+CALL create_policy('own_rows', 'docs', 'owner = getvariable(''app_user'')');
 
-SET rls_user = 'alice';
+SET VARIABLE app_user = 'alice';
 SELECT title FROM docs;   -- a1, a2
 
-SET rls_user = 'bob';
+SET VARIABLE app_user = 'bob';
 SELECT title FROM docs;   -- b1
 ```
 
@@ -44,8 +44,8 @@ ALTER TABLE <table> { ENABLE | DISABLE } ROW LEVEL SECURITY
 ```
 
 `AS PERMISSIVE` and `FOR ALL` are the defaults. When only `WITH CHECK` is given, its expression is
-used for visibility as well. `TO <role>` is rejected: there are no roles, only the single identity
-described below. There is no `DROP POLICY` statement - DuckDB's own grammar already accepts that
+used for visibility as well. `TO <role>` is rejected: this extension has no notion of a user or a
+role at all. There is no `DROP POLICY` statement - DuckDB's own grammar already accepts that
 spelling and rejects it later, so a parser extension never sees it; use `drop_policy()`.
 
 The same objects are reachable through functions, which cover removal and introspection:
@@ -58,7 +58,6 @@ The same objects are reachable through functions, which cover removal and intros
 | `CALL drop_policy(name, tbl)` | Remove a policy |
 | `SELECT * FROM rls_tables()` | Which tables are registered, and whether RLS is on |
 | `SELECT * FROM rls_policies()` | Every policy, with its expression and options |
-| `SELECT rls_current_user()` | The current identity, i.e. the `rls_user` setting |
 
 The two statements reach the extension by different routes, which is visible in one place only.
 `CREATE POLICY` arrives through the ordinary parser extension: DuckDB's own grammar fails on it,
@@ -91,95 +90,54 @@ Named parameters of `create_policy`:
 - `with_check` - the expression new rows must satisfy on INSERT and UPDATE. When omitted, the
   `using_expr` is used, so a policy cannot write a row it would then hide.
 
-### Identity and capabilities
+### What the extension does not do
 
-**This extension authenticates nothing and grants nothing.** It enforces policies against a
-*principal* someone else decided on. A principal is three fields and that is the whole of the
-authority surface:
+**This extension has no notion of a user, a role or a grant, and authenticates nothing.** It
+enforces policies, and it can be told to stop. That is all of it.
 
-```cpp
-struct RLSPrincipal {
-    string identity;        // what rls_current_user() returns
-    bool may_administer;    // may change and inspect policies
-    bool may_bypass;        // reads and writes unfiltered, with no WITH CHECK
-};
-```
-
-Everything else the extension does - which filter goes on which scan, how permissive and
-restrictive policies combine, what a `WITH CHECK` is evaluated against - is mechanism, and is
-deliberately not pluggable: it is the thing being guaranteed.
-
-#### Binding one
-
-From C++, with no SQL spelling. That is the guarantee: a client that can only send SQL cannot
-choose its own identity or capabilities.
-
-```cpp
-#include "rls/principal.hpp"
-
-void MyAuthExtension::OnConnectionOpened(ClientContext &context) {
-    RLSBindPrincipal(context, RLSPrincipal {subject, false, false});
-}
-```
-
-The principal lives in the connection's `registered_state`, which no query can reach - it cannot be
-read back, raised, lowered or cleared from SQL. `RLSClearPrincipal` releases it, so a pooled
-connection does not carry one session's capabilities into the next.
-
-Note the shape: an extension doing authentication **calls** this, it does not implement an
-interface this extension registers. There is nothing to register, no ordering between plugins, and
-no callback running inside a half-optimized plan.
-
-#### The two modes
-
-| | unsealed (default) | sealed |
-| --- | --- | --- |
-| Connection with no principal | identity from `rls_user`, **may administer**, no bypass | no identity, no administration, no bypass |
-| Connection with a principal | the principal decides all three | the principal decides all three |
-
-Unsealed is plain DuckDB: a session declares its own policies, exactly as it always could. It is
-what the test suite and the CLI run in. Sealing is one decision:
-
-```cpp
-RLSSeal(*db.instance);       // or, from SQL: SET GLOBAL rls_sealed = true
-```
-
-It is **one-way**. A latch that only closes needs no reasoning about ordering or windows, and the
-direction it moves in is the safe one. Closing it from SQL is allowed because it only ever moves
-towards enforcement, and because it is the one part of the seam a host that cannot call into C++
-can reach; opening it is allowed from nowhere.
-
-Bypass is never granted by default in either mode - it is something an embedder asks for by name.
-It is also all-or-nothing rather than per-table: a per-table bypass is already expressible as a
-policy (`rls_current_user() = 'reporting' OR ...`), and making it a capability would be the first
-half of a grant system.
-
-#### The `rls_user` setting
-
-Consulted only on an unsealed database with no principal bound:
+A policy that has to know who is asking reads that from wherever the embedding application put it.
+DuckDB's own session variables are enough for most hosts and cost this extension nothing:
 
 ```sql
-SET rls_user = 'alice';
+SET VARIABLE app_user = 'alice';
+CALL create_policy('own_rows', 'docs', 'owner = getvariable(''app_user'')');
 ```
 
-A bare `SET` is session-scoped. `SET GLOBAL rls_user = ...` applies to every connection - use it
-only for a single-user process. Once a principal is bound, or once the database is sealed, `SET
-rls_user` is refused rather than silently ignored.
+An application that wants something SQL cannot forge registers a scalar function of its own, from
+its own extension, and policies call that instead. Either way the value is not this extension's
+business: it binds the expression, evaluates it per row, and does not look at what is in it. With
+nothing configured the comparison yields `NULL`, which hides every row rather than showing them.
 
-Either way, with no identity configured `rls_current_user()` is `NULL`, so a policy comparing
-against it matches nothing.
+### Bypassing
+
+One setting, false unless asked for:
+
+```sql
+SET rls_bypass = true;          -- this connection
+SET GLOBAL rls_bypass = true;   -- every connection that has not set its own
+```
+
+A bypassing connection reads and writes every protected table with no filter and no `WITH CHECK` -
+what a backup, a restore or a migration needs - and may run with the optimizer off, since
+enforcement was not going to apply to it anyway. It is all-or-nothing rather than per-table: a
+per-table bypass is already expressible as a policy, and making it a capability would be the first
+half of a grant system.
+
+This is the whole of the authority surface. Everything else the extension does - which filter goes
+on which scan, how permissive and restrictive policies combine, what a `WITH CHECK` is evaluated
+against - is mechanism, and is not configurable: it is the thing being guaranteed.
 
 #### What the boundary actually is
 
-**Code running in the process** against **SQL arriving over the wire** - not privileged against
-unprivileged callers. Any extension loaded into the same process can call `RLSBindPrincipal`, just
-as it could reach the policy store directly. For an embedded database that is the boundary that
-matters, but it is the one being claimed and no more.
+`rls_bypass` is a plain DuckDB setting, so **anything that can send arbitrary SQL can turn
+enforcement off for itself**, and can equally drop the policies with `drop_policy()` or
+`ALTER TABLE ... DISABLE ROW LEVEL SECURITY`. That is deliberate, and it is the line worth being
+explicit about: this extension is a *mechanism* for applying policies to plans, and the policy
+about who may bypass belongs to whoever builds the SQL. It holds against a client that sends
+queries the application composed; it does not hold against a client handed a raw SQL console.
 
-One consequence worth stating: a host that cannot call into C++ - a Python or Node embedder -
-cannot bind a principal, so under `sealed` every one of its connections is powerless. That is not a
-gap but the design working: the only place a secret escapes SQL is inside the process. Such a host
-either loads a small C++ extension that binds the principal, or stays unsealed.
+An application that needs the stronger boundary keeps raw SQL away from its users - which is what
+an embedded database usually looks like - and simply never emits `SET rls_bypass`.
 
 ## Semantics
 
@@ -203,7 +161,7 @@ It is **deny by default**:
 - A policy expression that cannot be parsed or bound is rejected when it is created, and fails the
   query if it stops binding later (say because a column was dropped). It never degrades into an
   unfiltered scan.
-- No identity configured means no rows for an identity-based policy.
+- Session state a policy reads but nothing set is `NULL`, so the comparison matches no row.
 - RLS enabled with no policy covering `INSERT` rejects every insert.
 
 Policies live in the `DatabaseInstance` object cache, not in SQL tables, so no query can read or
@@ -223,7 +181,7 @@ them and `ROLLBACK` discards them.
 | `deny_by_default.test` | Every fail-closed path |
 | `policy_management.test` | Lifecycle, introspection, error handling |
 | `policy_combination.test` | Permissive OR, restrictive AND, per-command policies |
-| `session_user.test` | `rls_user` driven policies, including prepared statements |
+| `policy_context.test` | Policies reading session state the application supplies, including prepared statements |
 | `transactions.test` | COMMIT / ROLLBACK of policy changes |
 | `isolation.test` | Per-database and per-schema scoping, tamper resistance |
 | `queries.test` | Projections, aggregates, joins, subqueries, views, CTEs, CTAS, index scans |
@@ -233,7 +191,7 @@ them and `ROLLBACK` discards them.
 | `expressions.test` | What a policy expression may contain |
 | `subqueries.test` | Subqueries in USING and in WITH CHECK, including correlated and nested RLS |
 | `enforcement.test` | RETURNING, MERGE INTO / ON CONFLICT, per-scan commands, optimizer settings, PREPARE |
-| `principal.test` | The `rls_user` fallback, sealing, and that SQL cannot bind or forge a principal |
+| `bypass.test` | `rls_bypass` at session and global scope, and what it does and does not switch off |
 | `write_visibility.test` | A row the `SELECT` policies hide cannot be updated, deleted or returned |
 
 The filter is keyed off the bound catalog entry rather than the scan function name, so index scans
@@ -291,8 +249,8 @@ back unfiltered.
 ## What a policy expression may contain
 
 Any scalar expression over the table's own columns: arithmetic, boolean logic, `BETWEEN`, `IN`
-lists, `CASE`, `CAST`, string and regex functions, list functions and lambdas, plus session state
-through `rls_current_user()` and `getvariable()`.
+lists, `CASE`, `CAST`, string and regex functions, list functions and lambdas, plus whatever the
+application uses to carry session state - `getvariable()`, or a function of its own.
 
 A `USING` expression may also contain a **subquery**, correlated or not, which is what makes the
 usual PostgreSQL membership pattern work:
@@ -300,7 +258,7 @@ usual PostgreSQL membership pattern work:
 ```sql
 CREATE POLICY member_can_read ON docs USING (
     EXISTS (SELECT 1 FROM membership m
-            WHERE m.doc = docs.id AND m.member = rls_current_user()));
+            WHERE m.doc = docs.id AND m.member = getvariable('app_user')));
 ```
 
 Those are applied differently from plain expressions. A subquery is turned into a join by DuckDB's
@@ -333,20 +291,19 @@ subquery are refused when the policy is declared - as they are in PostgreSQL.
 
 ## Known gaps
 
-- **No roles.** There is a single identity per connection, no `TO role` clause and no role
-  hierarchy. `may_bypass` is the nearest thing to PostgreSQL's `BYPASSRLS`, and there is no
+- **No users and no roles.** No `TO role` clause, no role hierarchy, and nothing that identifies a
+  connection. `rls_bypass` is the nearest thing to PostgreSQL's `BYPASSRLS`, and there is no
   equivalent of `FORCE ROW LEVEL SECURITY` - both of those rest on object ownership, which DuckDB
   does not have.
 - **Nothing here authenticates.** RLS is enforcement of a decision the embedding application has
-  already made; see *Identity and capabilities* for what that decision is and how it arrives.
+  already made; see *What the extension does not do* for where that decision lives.
 - **No `ALTER POLICY`, and no `DROP POLICY` statement.** `drop_policy()` and a re-`create_policy()`
   do the same things.
 - **Policies are not persisted.** They live in memory for the lifetime of the database instance and
   have to be re-declared when it is reopened. In PostgreSQL a policy is a catalog object.
 - **Dropping a table does not drop its policies.** A table recreated under the same name comes back
   protected; release the name with `drop_policy`. This errs towards denying rows.
-- **`TRUNCATE` behaves as a filtered `DELETE`**, removing only the rows the current identity can
-  see. PostgreSQL does not subject `TRUNCATE` to row security at all - it requires the table
+- **`TRUNCATE` behaves as a filtered `DELETE`**, removing only the rows the policies admit. PostgreSQL does not subject `TRUNCATE` to row security at all - it requires the table
   owner's privilege and empties the table. The difference is in the restrictive direction, but it
   is a difference.
 - **`SELECT` policies are applied to an `UPDATE` or `DELETE` target unconditionally**, where
@@ -370,18 +327,14 @@ subquery are refused when the policy is declared - as they are in PostgreSQL.
 
 ```sh
 make test        # the sqllogictest suite
-make test_cpp    # the C++ tests: test_principal and test_race
+make test_cpp    # test_race
 ```
 
-The two C++ tests build against the release library and run as standalone programs, rather than as
-cases in the unittest binary, because the extension CI-tools build passes
+`test_race` builds against the release library and runs as a standalone program, rather than as a
+case in the unittest binary, because the extension CI-tools build passes
 `ENABLE_UNITTEST_CPP_TESTS=FALSE`.
 
-`test_principal` exists because `RLSBindPrincipal` has no SQL spelling - that is the point of it -
-so sqllogictest cannot reach the seam. It covers the three capabilities independently, that
-releasing a principal releases them, and that an empty identity is refused.
-
-`test_race` needs two connections running at once, which sqllogictest also cannot express. It holds
+It needs two connections running at once, which sqllogictest also cannot express. It holds
 `disabled_optimizers` down from one connection while another reads a protected table, and fails if
 any query comes back unfiltered. Both refusals and correctly filtered results are passes; the run
 reports as inconclusive if the attacker never won the race, so a green result cannot come from the

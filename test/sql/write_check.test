@@ -154,7 +154,7 @@ INSERT INTO r VALUES (99, 10);
 ----
 new row violates row-level security policy for table "r"
 
-# The check follows the session identity.
+# The check follows the same session state the read filter does.
 statement ok
 CREATE TABLE docs (id INTEGER, owner VARCHAR);
 
@@ -162,7 +162,7 @@ statement ok
 CALL enable_rls('docs');
 
 statement ok
-CALL create_policy('own_rows', 'docs', 'owner = rls_current_user()');
+CALL create_policy('own_rows', 'docs', 'owner = getvariable(''app_user'')');
 
 statement error
 INSERT INTO docs VALUES (1, 'alice');
@@ -170,7 +170,7 @@ INSERT INTO docs VALUES (1, 'alice');
 new row violates row-level security policy for table "docs"
 
 statement ok
-SET rls_user = 'alice';
+SET VARIABLE app_user = 'alice';
 
 statement ok
 INSERT INTO docs VALUES (1, 'alice');
@@ -373,10 +373,10 @@ statement ok
 CALL enable_rls('oc');
 
 statement ok
-CALL create_policy('own', 'oc', 'owner = rls_current_user()', with_check := 'owner = rls_current_user()');
+CALL create_policy('own', 'oc', 'owner = getvariable(''app_user'')', with_check := 'owner = getvariable(''app_user'')');
 
 statement ok
-SET rls_user = 'alice';
+SET VARIABLE app_user = 'alice';
 
 query I
 UPDATE oc SET tag = 'z';
@@ -418,7 +418,7 @@ statement ok
 CALL enable_rls('ock');
 
 statement ok
-CALL create_policy('own', 'ock', 'owner = rls_current_user()', with_check := 'owner = rls_current_user()');
+CALL create_policy('own', 'ock', 'owner = getvariable(''app_user'')', with_check := 'owner = getvariable(''app_user'')');
 
 query I
 UPDATE ock SET tag = 'z';
@@ -446,7 +446,7 @@ statement ok
 CALL enable_rls('ocg');
 
 statement ok
-CALL create_policy('own', 'ocg', 'owner = rls_current_user()', with_check := 'owner = rls_current_user()');
+CALL create_policy('own', 'ocg', 'owner = getvariable(''app_user'')', with_check := 'owner = getvariable(''app_user'')');
 
 query I
 UPDATE ocg SET tag = 'z';

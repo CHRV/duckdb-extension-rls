@@ -20,9 +20,9 @@ statement ok
 ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
 
 # The canonical PostgreSQL idiom: a correlated EXISTS against a membership table, keyed on the
-# session identity.
+# session state the policy reads.
 statement ok
-CREATE POLICY member_can_read ON docs USING (EXISTS (SELECT 1 FROM membership m WHERE m.doc = docs.id AND m.member = rls_current_user()));
+CREATE POLICY member_can_read ON docs USING (EXISTS (SELECT 1 FROM membership m WHERE m.doc = docs.id AND m.member = getvariable('app_user')));
 
 query I
 SELECT count(*) FROM docs;
@@ -30,7 +30,7 @@ SELECT count(*) FROM docs;
 0
 
 statement ok
-SET rls_user = 'alice';
+SET VARIABLE app_user = 'alice';
 
 query I
 SELECT title FROM docs ORDER BY title;
@@ -38,7 +38,7 @@ SELECT title FROM docs ORDER BY title;
 a
 
 statement ok
-SET rls_user = 'bob';
+SET VARIABLE app_user = 'bob';
 
 query I
 SELECT title FROM docs ORDER BY title;
@@ -86,7 +86,7 @@ statement ok
 CALL drop_policy('member_can_read', 'docs');
 
 statement ok
-CREATE POLICY in_form ON docs USING (id IN (SELECT doc FROM membership WHERE member = rls_current_user()));
+CREATE POLICY in_form ON docs USING (id IN (SELECT doc FROM membership WHERE member = getvariable('app_user')));
 
 query I
 SELECT title FROM docs ORDER BY title;
@@ -303,10 +303,10 @@ statement ok
 ALTER TABLE notes ENABLE ROW LEVEL SECURITY;
 
 statement ok
-CREATE POLICY granted ON notes USING (true) WITH CHECK (EXISTS (SELECT 1 FROM grants g WHERE g.note = notes.id AND g.member = rls_current_user()));
+CREATE POLICY granted ON notes USING (true) WITH CHECK (EXISTS (SELECT 1 FROM grants g WHERE g.note = notes.id AND g.member = getvariable('app_user')));
 
 statement ok
-SET rls_user = 'alice';
+SET VARIABLE app_user = 'alice';
 
 # Every row of one statement is checked, and one bad row refuses the statement.
 statement error

@@ -296,8 +296,8 @@ ParserExtensionParseResult ParseCreatePolicy(StatementScanner &scanner) {
 
 	if (scanner.Match("TO")) {
 		return ParserExtensionParseResult(
-		    "CREATE POLICY ... TO <role> is not supported: this extension has a single identity, taken from the "
-		    "rls_user setting and readable as rls_current_user()");
+		    "CREATE POLICY ... TO <role> is not supported: this extension has no notion of a user or a role. A "
+		    "policy that has to know who is asking reads that from wherever the application put it");
 	}
 
 	if (scanner.Match("USING")) {

@@ -9,7 +9,7 @@
 #include "duckdb/main/settings.hpp"
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/main/prepared_statement_data.hpp"
-#include "rls/principal.hpp"
+#include "rls/bypass.hpp"
 
 #include <algorithm>
 
@@ -36,11 +36,8 @@ RLSTableState RLSTransactionState::VisibleState(ClientContext &context, const RL
 }
 
 void RLSTransactionState::Push(ClientContext &context, RLSOperation op) {
-	// Every path that changes a policy or switches RLS on a table funnels through here - the four
-	// management functions and both statement forms - so this is the only place administration has
-	// to be gated. Without it, enforcement is advisory: a session that can reach disable_rls can
-	// undo every filter in one statement.
-	RLSRequireAdministrator(context, "change row-level security policies");
+	// Every path that changes a policy or switches RLS on a table funnels through here: the four
+	// management functions and both statement forms.
 	bool known = false;
 	auto state = VisibleState(context, op.key, known);
 

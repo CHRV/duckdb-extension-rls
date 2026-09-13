@@ -1,0 +1,98 @@
+# name: test/sql/policy_context.test
+# description: A policy reading session state the application supplies
+# group: [rls]
+
+require rls
+
+# This extension has no notion of a user. A policy that has to know who is asking reads that from
+# wherever the embedding application put it - here DuckDB's own session variables, which is what an
+# application with no C++ of its own has to hand. Nothing below is extension machinery.
+
+statement ok
+CREATE TABLE docs (id INTEGER, owner VARCHAR, title VARCHAR);
+
+statement ok
+INSERT INTO docs VALUES (1, 'alice', 'a1'), (2, 'bob', 'b1'), (3, 'alice', 'a2'), (4, 'carol', 'c1');
+
+statement ok
+CALL enable_rls('docs');
+
+statement ok
+CALL create_policy('own_rows', 'docs', 'owner = getvariable(''app_user'')');
+
+# Nothing configured yet: the variable is NULL, so the comparison never matches and the table is
+# empty rather than open.
+query I
+SELECT count(*) FROM docs;
+----
+0
+
+statement ok
+SET VARIABLE app_user = 'alice';
+
+query I
+SELECT title FROM docs ORDER BY title;
+----
+a1
+a2
+
+statement ok
+SET VARIABLE app_user = 'bob';
+
+query I
+SELECT title FROM docs ORDER BY title;
+----
+b1
+
+# A value with no matching rows sees nothing rather than everything.
+statement ok
+SET VARIABLE app_user = 'nobody';
+
+query I
+SELECT count(*) FROM docs;
+----
+0
+
+# A prepared statement must not keep serving the value that was active when it was prepared.
+statement ok
+SET VARIABLE app_user = 'alice';
+
+statement ok
+PREPARE visible AS SELECT count(*) FROM docs;
+
+query I
+EXECUTE visible;
+----
+2
+
+statement ok
+SET VARIABLE app_user = 'bob';
+
+query I
+EXECUTE visible;
+----
+1
+
+statement ok
+SET VARIABLE app_user = 'nobody';
+
+query I
+EXECUTE visible;
+----
+0
+
+# It drives DML row visibility the same way.
+statement ok
+SET VARIABLE app_user = 'alice';
+
+statement ok
+DELETE FROM docs;
+
+statement ok
+CALL disable_rls('docs');
+
+query II
+SELECT owner, title FROM docs ORDER BY title;
+----
+bob	b1
+carol	c1

@@ -19,7 +19,7 @@
 #include "rls/policy_store.hpp"
 #include "rls/policy_subplan.hpp"
 #include "rls/policy_transaction.hpp"
-#include "rls/principal.hpp"
+#include "rls/bypass.hpp"
 #include "rls/write_check.hpp"
 
 namespace duckdb {

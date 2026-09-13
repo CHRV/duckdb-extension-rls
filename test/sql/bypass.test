@@ -1,0 +1,131 @@
+# name: test/sql/bypass.test
+# description: The rls_bypass setting, which is the whole of the extension's authority surface
+# group: [rls]
+
+require rls
+
+statement ok
+CREATE TABLE docs (id INTEGER, owner VARCHAR);
+
+statement ok
+INSERT INTO docs VALUES (1, 'alice'), (2, 'bob');
+
+statement ok
+CALL enable_rls('docs');
+
+statement ok
+CALL create_policy('own_rows', 'docs', 'owner = getvariable(''app_user'')');
+
+statement ok
+SET VARIABLE app_user = 'alice';
+
+# False unless asked for: nothing acquires the bypass by being early, or by not having been
+# configured.
+query I
+SELECT current_setting('rls_bypass');
+----
+false
+
+query I
+SELECT count(*) FROM docs;
+----
+1
+
+# Session scope.
+statement ok
+SET rls_bypass = true;
+
+query I
+SELECT count(*) FROM docs;
+----
+2
+
+# And no WITH CHECK either: a row nothing would let this session read back is still written.
+statement ok
+INSERT INTO docs VALUES (3, 'carol');
+
+query I
+SELECT count(*) FROM docs;
+----
+3
+
+# It can delete that row too, which a filtered session could not: the row is not visible to it, and
+# a row it cannot see is a row it cannot touch.
+statement ok
+DELETE FROM docs WHERE id = 3;
+
+statement ok
+SET rls_bypass = false;
+
+query I
+SELECT count(*) FROM docs;
+----
+1
+
+# A bypassing session may run unoptimized, since enforcement was not going to apply to it anyway.
+statement ok
+SET rls_bypass = true;
+
+statement ok
+PRAGMA disable_optimizer;
+
+query I
+SELECT count(*) FROM docs;
+----
+2
+
+statement ok
+PRAGMA enable_optimizer;
+
+statement ok
+SET rls_bypass = false;
+
+# Without it, enforcement is the optimizer pass, so the next read of a protected table is refused
+# and the setting is put back.
+statement ok
+PRAGMA disable_optimizer;
+
+statement error
+SELECT count(*) FROM docs;
+----
+row-level security
+
+query I
+SELECT count(*) FROM docs;
+----
+1
+
+# Global scope, which is the other spelling the setting answers to. con1 was opened before it was
+# set and picks it up all the same, because a session that never set it reads the global value.
+statement ok con1
+SET VARIABLE app_user = 'alice';
+
+query I con1
+SELECT count(*) FROM docs;
+----
+1
+
+statement ok
+SET GLOBAL rls_bypass = true;
+
+query I con1
+SELECT count(*) FROM docs;
+----
+2
+
+# A session that set it for itself keeps its own answer, in either direction.
+statement ok con1
+SET rls_bypass = false;
+
+query I con1
+SELECT count(*) FROM docs;
+----
+1
+
+statement ok
+SET GLOBAL rls_bypass = false;
+
+query I
+SELECT count(*) FROM docs;
+----
+1

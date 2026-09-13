@@ -6,9 +6,16 @@ require rls
 
 # The extension registers its management and introspection functions.
 query I
-SELECT count(DISTINCT function_name) FROM duckdb_functions() WHERE function_name IN ('enable_rls', 'disable_rls', 'create_policy', 'drop_policy', 'rls_tables', 'rls_policies', 'rls_current_user');
+SELECT count(DISTINCT function_name) FROM duckdb_functions() WHERE function_name IN ('enable_rls', 'disable_rls', 'create_policy', 'drop_policy', 'rls_tables', 'rls_policies');
 ----
-7
+6
+
+# And nothing resembling a user: whoever is asking is the application's business, not this
+# extension's.
+query I
+SELECT count(*) FROM duckdb_functions() WHERE function_name LIKE 'rls_%user%';
+----
+0
 
 statement ok
 CREATE TABLE users (id INTEGER, name VARCHAR, department_id INTEGER, salary INTEGER);
