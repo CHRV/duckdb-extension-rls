@@ -1,0 +1,229 @@
+# name: test/sql/attach_identity.test
+# description: An attached alias is not the identity of a database - reusing or renaming one
+# group: [rls]
+
+require rls
+
+# Bug A: a table protected in one file must not stay protected once that file is detached and a
+# different one is attached under the same alias. The store is keyed by alias, so this only works
+# if something notices the alias now names a different database and drops what was recorded under
+# it.
+statement ok
+ATTACH '{TEST_DIR}/identity_first.db' AS db2;
+
+statement ok
+CREATE TABLE db2.main.t (id INTEGER, owner VARCHAR);
+
+statement ok
+INSERT INTO db2.main.t VALUES (1, 'alice'), (2, 'bob');
+
+statement ok
+CALL enable_rls('db2.main.t');
+
+statement ok
+CALL create_policy('own', 'db2.main.t', 'owner = ''alice''');
+
+query I
+SELECT count(*) FROM db2.main.t;
+----
+1
+
+statement ok
+DETACH db2;
+
+# A different file, with a table of the same name that was never protected.
+statement ok
+ATTACH '{TEST_DIR}/identity_second.db' AS db2;
+
+statement ok
+CREATE TABLE db2.main.t (id INTEGER, owner VARCHAR);
+
+statement ok
+INSERT INTO db2.main.t VALUES (1, 'alice'), (2, 'bob'), (3, 'carol');
+
+query I
+SELECT count(*) FROM db2.main.t;
+----
+3
+
+query I
+SELECT count(*) FROM rls_tables() WHERE database_name = 'db2';
+----
+0
+
+statement ok
+DETACH db2;
+
+# Bug A, fail-open direction: a leftover permissive policy must not widen what the new database's
+# own, narrower policy allows. If SyncCatalogIdentity failed to purge the old entries, the new
+# database's log would be replayed on top of them and 'true' would OR into the narrow policy.
+statement ok
+ATTACH '{TEST_DIR}/identity_wide.db' AS db3;
+
+statement ok
+CREATE TABLE db3.main.t (id INTEGER, owner VARCHAR);
+
+statement ok
+INSERT INTO db3.main.t VALUES (1, 'alice'), (2, 'bob');
+
+statement ok
+CALL enable_rls('db3.main.t');
+
+statement ok
+CALL create_policy('wide_permissive', 'db3.main.t', 'true');
+
+query I
+SELECT count(*) FROM db3.main.t;
+----
+2
+
+statement ok
+DETACH db3;
+
+statement ok
+ATTACH '{TEST_DIR}/identity_narrow.db' AS db3;
+
+statement ok
+CREATE TABLE db3.main.t (id INTEGER, owner VARCHAR);
+
+statement ok
+INSERT INTO db3.main.t VALUES (1, 'alice'), (2, 'bob'), (3, 'carol');
+
+statement ok
+CALL enable_rls('db3.main.t');
+
+statement ok
+CALL create_policy('own_narrow', 'db3.main.t', 'owner = ''alice''');
+
+# Only db3's own narrow policy is in force - the leftover 'true' from identity_wide.db does not
+# OR into it.
+query I
+SELECT count(*) FROM db3.main.t;
+----
+1
+
+statement ok
+DETACH db3;
+
+# Bug B: renaming a database with ALTER DATABASE ... SET ALIAS TO carries its policies to the new
+# name, rather than leaving them stranded under the old one with nothing enforcing them any more.
+statement ok
+ATTACH '{TEST_DIR}/identity_renamed.db' AS olddb;
+
+statement ok
+CREATE TABLE olddb.main.t (id INTEGER, owner VARCHAR);
+
+statement ok
+INSERT INTO olddb.main.t VALUES (1, 'alice'), (2, 'bob');
+
+statement ok
+CALL enable_rls('olddb.main.t');
+
+statement ok
+CALL create_policy('own', 'olddb.main.t', 'owner = ''alice''');
+
+query I
+SELECT count(*) FROM olddb.main.t;
+----
+1
+
+statement ok
+ALTER DATABASE olddb SET ALIAS TO newdb;
+
+# Still filtered under the new name - the policy was not lost, and it is not silently unenforced.
+query I
+SELECT count(*) FROM newdb.main.t;
+----
+1
+
+# Filtered by database_name rather than table_name: db3, detached above with nothing re-attached in
+# its place, is still listed under its old alias too - the documented DETACH-without-re-attach gap,
+# not something this query is checking.
+query III
+SELECT database_name, table_name, rls_enabled FROM rls_tables() WHERE database_name = 'newdb';
+----
+newdb	t	true
+
+# The old name resolves to nothing at all now, catalog-wise - DuckDB itself refuses it - and it is
+# not the stale entry rls_tables() reports under either.
+statement error
+SELECT count(*) FROM olddb.main.t;
+----
+does not exist
+
+statement ok
+DETACH newdb;
+
+# Ordinary cases, pinned from both sides so the fix does not overcorrect:
+
+# The same file attached again under a different alias still carries its policies - the promise
+# persistence_attach.test already makes, repeated here so a regression in SyncCatalogIdentity would
+# be caught by two suites rather than one.
+statement ok
+ATTACH '{TEST_DIR}/identity_carried.db' AS alias_one;
+
+statement ok
+CREATE TABLE alias_one.docs (id INTEGER, owner VARCHAR);
+
+statement ok
+INSERT INTO alias_one.docs VALUES (1, 'alice'), (2, 'bob');
+
+statement ok
+CALL enable_rls('alias_one.main.docs');
+
+statement ok
+CALL create_policy('alice_only', 'alias_one.main.docs', 'owner = ''alice''');
+
+statement ok
+DETACH alias_one;
+
+statement ok
+ATTACH '{TEST_DIR}/identity_carried.db' AS alias_two;
+
+query I
+SELECT count(*) FROM alias_two.docs;
+----
+1
+
+query III
+SELECT database_name, table_name, rls_enabled FROM rls_tables() WHERE database_name = 'alias_two';
+----
+alias_two	docs	true
+
+statement ok
+DETACH alias_two;
+
+# Attaching a second, unrelated database does not disturb the first: SyncCatalogIdentity acts only
+# on the alias and oid it is asked about.
+statement ok
+ATTACH '{TEST_DIR}/identity_carried.db' AS alias_two;
+
+statement ok
+ATTACH '{TEST_DIR}/identity_unrelated.db' AS unrelated;
+
+statement ok
+CREATE TABLE unrelated.other (id INTEGER);
+
+statement ok
+INSERT INTO unrelated.other VALUES (1), (2), (3);
+
+query I
+SELECT count(*) FROM alias_two.docs;
+----
+1
+
+query I
+SELECT count(*) FROM unrelated.other;
+----
+3
+
+query I
+SELECT count(*) FROM rls_tables() WHERE database_name = 'unrelated';
+----
+0
+
+statement ok
+DETACH alias_two;
+
+statement ok
+DETACH unrelated;

@@ -43,6 +43,13 @@ static bool ServiceAccountsBypass(ClientContext &context) {
 	return state && state->is_service_account;
 }
 
+//! A check that still reads the setting, alongside its own state - the shape that makes a leftover
+//! session value dangerous rather than merely inert. bypass.hpp invites exactly this: "Read the
+//! setting from the check if it should still count."
+static bool ServiceAccountsOrSettingBypass(ClientContext &context) {
+	return ServiceAccountsBypass(context) || RLSBypassFromSetting(context);
+}
+
 static void MarkServiceAccount(Connection &connection) {
 	auto state = connection.context->registered_state->GetOrCreate<ServiceAccountState>(
 	    ServiceAccountState::REGISTERED_NAME);
@@ -66,6 +73,24 @@ int main() {
 		Check("SET rls_bypass is accepted", !alice.Query("SET rls_bypass = true")->HasError());
 		Check("and switches enforcement off", VisibleRows(alice) == 2);
 		alice.Query("SET rls_bypass = false");
+	}
+
+	printf("\n-- installing a check that reads the setting clears a leftover value first\n");
+	{
+		// A leftover session value only matters once something reads it again. Under the default
+		// check it already decided everything there was to decide; the danger is a check installed
+		// later that reads the setting too, as bypass.hpp invites, and would otherwise inherit
+		// whatever this connection happened to leave lying around.
+		Connection leftover(db);
+		leftover.Query("SET VARIABLE app_user = 'alice'");
+		Check("filtered to start with, under the default check", VisibleRows(leftover) == 1);
+		Check("SET rls_bypass = true is accepted while the default check answers for it",
+		      !leftover.Query("SET rls_bypass = true")->HasError());
+		Check("and switches enforcement off for this connection", VisibleRows(leftover) == 2);
+
+		RLSSetBypassCheck(*db.instance, ServiceAccountsOrSettingBypass);
+		Check("installing a check that reads the setting does not inherit the leftover value",
+		      VisibleRows(leftover) == 1);
 	}
 
 	RLSSetBypassCheck(*db.instance, ServiceAccountsBypass);

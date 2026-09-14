@@ -1,0 +1,159 @@
+# name: test/sql/persistence_attach.test
+# description: Which databases carry their policies, and which only hold them for the session
+# group: [rls]
+
+require rls
+
+# An in-memory database has nothing to persist to and nothing to persist for: its policies last
+# exactly as long as it does, which is the whole of its life.
+statement ok
+CREATE TABLE mem_t (id INTEGER, dept INTEGER);
+
+statement ok
+INSERT INTO mem_t VALUES (1, 10), (2, 20);
+
+statement ok
+CALL enable_rls('mem_t');
+
+statement ok
+CALL create_policy('dept_10', 'mem_t', 'dept = 10');
+
+query I
+SELECT persisted FROM rls_tables() WHERE table_name = 'mem_t';
+----
+false
+
+query I
+SELECT count(*) FROM mem_t;
+----
+1
+
+# Nothing was written, so no log was bootstrapped either
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE schema_name = '__rls';
+----
+0
+
+# Policies follow the file they protect, not the alias it is attached under
+statement ok
+ATTACH '{TEST_DIR}/rls_attached.db' AS first;
+
+statement ok
+CREATE TABLE first.docs (id INTEGER, owner VARCHAR);
+
+statement ok
+INSERT INTO first.docs VALUES (1, 'alice'), (2, 'bob');
+
+statement ok
+CALL enable_rls('first.main.docs');
+
+statement ok
+CALL create_policy('alice_only', 'first.main.docs', 'owner = ''alice''');
+
+query I
+SELECT persisted FROM rls_tables() WHERE table_name = 'docs';
+----
+true
+
+query I
+SELECT count(*) FROM first.docs;
+----
+1
+
+statement ok
+DETACH first;
+
+statement ok
+ATTACH '{TEST_DIR}/rls_attached.db' AS second;
+
+# Same file, different alias, same policy - the log records the schema and table, and takes the
+# database name from wherever it is attached this time.
+query I
+SELECT count(*) FROM second.docs;
+----
+1
+
+query III
+SELECT database_name, table_name, rls_enabled FROM rls_tables() WHERE database_name = 'second';
+----
+second	docs	true
+
+statement ok
+DETACH second;
+
+# Attached read-only, the log can still be read - it just cannot be added to
+statement ok
+ATTACH '{TEST_DIR}/rls_attached.db' AS ro (READ_ONLY);
+
+query I
+SELECT count(*) FROM ro.docs;
+----
+1
+
+query I
+SELECT persisted FROM rls_tables() WHERE database_name = 'ro';
+----
+false
+
+# A policy declared on it holds for this session and says that it will not outlive it
+statement ok
+CALL create_policy('nobody', 'ro.main.docs', 'false', permissive=false);
+
+query I
+SELECT count(*) FROM ro.docs;
+----
+0
+
+query I
+SELECT persisted FROM rls_tables() WHERE database_name = 'ro';
+----
+false
+
+statement ok
+DETACH ro;
+
+# Declaring a policy is a write, so DuckDB's one-database-per-transaction rule reaches it: a
+# transaction that has already written to one database cannot also write a policy down in another.
+statement ok
+ATTACH '{TEST_DIR}/rls_other.db' AS other;
+
+statement ok
+CREATE TABLE other.t (id INTEGER);
+
+statement ok
+ATTACH '{TEST_DIR}/rls_third.db' AS third;
+
+statement ok
+CREATE TABLE third.t (id INTEGER);
+
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO other.t VALUES (1)
+
+statement error
+CALL enable_rls('third.main.t')
+----
+can only write to a single attached database
+
+statement ok
+ROLLBACK
+
+# The same two statements against the same database are an ordinary transaction
+statement ok
+BEGIN
+
+statement ok
+INSERT INTO other.t VALUES (1)
+
+statement ok
+CALL enable_rls('other.main.t')
+
+statement ok
+COMMIT
+
+query I
+SELECT count(*) FROM other.t;
+----
+0

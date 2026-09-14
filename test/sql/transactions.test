@@ -146,3 +146,34 @@ query I
 SELECT count(*) FROM t;
 ----
 1
+
+# AnyTableProtected has to count a pending DISABLE_TABLE the same way it already counts a pending
+# ENABLE_TABLE, rather than falling back to the committed counter whenever anything at all is
+# pending. `t` is the only table this file ever enables RLS on, so disabling it here - even
+# uncommitted - leaves this transaction with nothing left to protect, and a query with the
+# optimizer switched off must be allowed rather than refused for enforcing something that, from
+# this transaction's own point of view, is no longer enabled.
+statement ok
+BEGIN;
+
+statement ok
+CALL disable_rls('t');
+
+statement ok
+PRAGMA disable_optimizer;
+
+query I
+SELECT count(*) FROM t;
+----
+2
+
+statement ok
+PRAGMA enable_optimizer;
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*) FROM t;
+----
+1

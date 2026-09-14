@@ -20,15 +20,17 @@ bool RLSBypassFromSetting(ClientContext &context) {
 }
 
 void RLSSetBypassCheck(DatabaseInstance &db, rls_bypass_check_t check) {
-	if (check && check != RLSBypassFromSetting) {
+	if (check) {
 		// The setting stops deciding here, and SET rls_bypass is refused from now on - so a value
 		// it happens to be holding would read true on a connection being filtered like any other,
 		// with nothing able to correct it. Clearing it is what keeps it honest, and is done ahead
 		// of the install so that the refusal does not fire on this very write.
 		//
-		// This reaches the database-wide value. A session that set one of its own beforehand keeps
-		// it, which is a reason to install the check while the database is being set up, before
-		// there are connections to have done that.
+		// This reaches only the database-wide value; a session that had already set one of its own
+		// is corrected separately, the next time that connection begins a query - see
+		// RLSForgetSessionBypassSetting and RLSPolicyStore::GetBypassCheckGeneration - so there is no
+		// longer a reason to insist on installing the check before connections start serving queries
+		// just to avoid that case.
 		auto &config = DBConfig::GetConfig(db);
 		ExtensionOption option;
 		if (config.TryGetExtensionOption(Identifier(RLS_BYPASS_SETTING), option)) {
@@ -42,11 +44,21 @@ void RLSSetBypassCheck(DatabaseInstance &db, rls_bypass_check_t check) {
 }
 
 bool RLSBypassCheckIsDefault(ClientContext &context) {
-	return RLSPolicyStore::Get(context).GetBypassCheck() == RLSBypassFromSetting;
+	return RLSPolicyStore::Get(context).BypassCheckIsDefault();
 }
 
 bool RLSMayBypass(ClientContext &context) {
 	return RLSPolicyStore::Get(context).GetBypassCheck()(context);
+}
+
+void RLSForgetSessionBypassSetting(ClientContext &context) {
+	auto &config = DBConfig::GetConfig(context);
+	optional_ptr<const ConfigurationOption> option;
+	auto index = config.TryGetSettingIndex(Identifier(RLS_BYPASS_SETTING), option);
+	if (!index.IsValid()) {
+		return;
+	}
+	context.config.user_settings.ClearSetting(index.GetIndex());
 }
 
 } // namespace duckdb

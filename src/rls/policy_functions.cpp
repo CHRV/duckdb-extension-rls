@@ -11,6 +11,7 @@
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "rls/bypass.hpp"
+#include "rls/policy_persistence.hpp"
 #include "rls/policy_store.hpp"
 #include "rls/policy_transaction.hpp"
 
@@ -303,18 +304,22 @@ static void EmitRows(RLSListState &state, DataChunk &output) {
 
 static unique_ptr<FunctionData> RLSTablesBind(ClientContext &, TableFunctionBindInput &,
                                               vector<LogicalType> &return_types, vector<Identifier> &names) {
-	names = {"database_name", "schema_name", "table_name", "rls_enabled", "policy_count"};
-	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::BOOLEAN,
-	                LogicalType::BIGINT};
+	names = {"database_name", "schema_name", "table_name", "rls_enabled", "policy_count", "persisted"};
+	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
+	                LogicalType::BOOLEAN, LogicalType::BIGINT,  LogicalType::BOOLEAN};
 	return nullptr;
 }
 
 static unique_ptr<GlobalTableFunctionState> RLSTablesInit(ClientContext &context, TableFunctionInitInput &) {
 	auto state = make_uniq<RLSListState>();
 	for (auto &entry : RLSTransactionState::Get(context).List(context)) {
+		// Whether this table's policies outlive the instance. False for an in-memory database, where
+		// they have nothing to outlive, and for one attached read-only, where they are lost on close -
+		// which is worth saying out loud rather than discovering at the next open.
 		state->rows.push_back({Value(entry.first.catalog), Value(entry.first.schema), Value(entry.first.table),
 		                       Value::BOOLEAN(entry.second.enabled),
-		                       Value::BIGINT(NumericCast<int64_t>(entry.second.policies.size()))});
+		                       Value::BIGINT(NumericCast<int64_t>(entry.second.policies.size())),
+		                       Value::BOOLEAN(RLSDatabasePersists(context, entry.first.catalog))});
 	}
 	return std::move(state);
 }

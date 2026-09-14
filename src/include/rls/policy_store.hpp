@@ -120,18 +120,105 @@ public:
 	//! decide whether enforcement has anything to protect.
 	bool HasEnabledTable() const;
 
+	//! Whether the persisted log of the attached database with this oid has already been replayed
+	//! into this instance. Keyed by oid rather than by name, because a database detached and
+	//! replaced by another under the same alias is a different database and has to be read again.
+	bool CatalogLoaded(idx_t oid);
+	//! Records that it has, and the sequence number the next appended operation should carry.
+	void MarkCatalogLoaded(idx_t oid, int64_t next_sequence);
+	//! Reserves `count` consecutive sequence numbers for operations about to be appended to that
+	//! database's log, and returns the first of them.
+	int64_t ReserveLogSequence(idx_t oid, idx_t count);
+
+	//! Reconciles `tables`, which is keyed by alias, against which database that alias currently
+	//! names. An alias can move in either direction since the last time this was asked: the database
+	//! it named can have been detached and a different one attached in its place, or the database
+	//! that still holds the alias can have been renamed to a different one with
+	//! ALTER DATABASE ... SET ALIAS TO. Only the second case means the entries recorded under the
+	//! alias are still about the right database, so this tells the two apart and either drops or
+	//! re-keys accordingly. Called once per query per attached database, from RLSLoadPersistedPolicies,
+	//! before anything asks whether a table under that alias is protected.
+	void SyncCatalogIdentity(const string &name, idx_t oid);
+
 	//! The question enforcement asks about authority; see rls/bypass.hpp. Held here because it is
 	//! scoped exactly as the policies are - one database, unreachable from SQL, for the life of the
 	//! instance - and read on every query, so it is an atomic rather than something guarded by
 	//! store_lock.
 	void SetBypassCheck(rls_bypass_check_t check);
 	rls_bypass_check_t GetBypassCheck() const;
+	//! Whether the check currently installed is the default one. Recorded at the point SetBypassCheck
+	//! is called rather than derived later by comparing function pointers - see the comment on
+	//! bypass_check_is_default below for why that comparison cannot be trusted.
+	bool BypassCheckIsDefault() const;
+	//! Bumped every time SetBypassCheck runs, so a connection can tell whether the check it last
+	//! checked against is still the one in force. See bypass_check_generation below and
+	//! RLSForgetSessionBypassSetting.
+	idx_t GetBypassCheckGeneration() const;
+
+	//! Taken by the first policy change a transaction makes and held until it commits or rolls back.
+	//! Without it two transactions each validate against their own snapshot, both pass a uniqueness
+	//! check only one of them can keep, and the loser is told its policy was created while the winner's
+	//! silently replaced it - which is the fail-open direction when the loser's was the restrictive one.
+	//! Re-checking at commit time cannot work: TransactionCommit runs after the transaction has already
+	//! committed, so there is nothing left to refuse. This refuses rather than waits, because waiting
+	//! would block inside a table function while the caller holds DuckDB transaction locks.
+	bool TryBeginPolicyChange();
+	void EndPolicyChange();
+
+	//! Records that this instance has seen a policy log on disk, whether by finding one at load time
+	//! or by creating one to append to. Called from policy_persistence.cpp, which is the only code
+	//! that ever finds or creates the log.
+	void MarkPolicyLogReachable();
+	//! Whether this instance has ever seen a policy log for the database it is scoped to. A database
+	//! with a reachable log has something for enforcement to protect even when no table is currently
+	//! enabled: the log itself, which every connection - bypassing or not - is refused unfiltered
+	//! access to, so a query that would run with the optimizer switched off has to be refused too.
+	bool HasReachablePolicyLog() const;
 
 private:
+	//! Recomputes enabled_tables from scratch. Requires store_lock to already be held: it walks
+	//! `tables`, which is only ever safe to read under that lock. Factored out of Apply so that
+	//! SyncCatalogIdentity can keep the count right after it purges or re-keys entries too, without
+	//! duplicating the walk.
+	void RecomputeEnabledTables();
+
 	mutex store_lock;
 	unordered_map<RLSTableKey, RLSTableState, RLSTableKeyHash> tables;
+	//! Oid of every attached database whose log has been replayed, mapped to the next sequence
+	//! number for it. Guarded by store_lock, like the policies it is bookkeeping for.
+	unordered_map<idx_t, int64_t> loaded_catalogs;
+	//! Which database each catalog alias currently names, and the alias each database currently
+	//! answers to. `tables` is keyed by the alias, because that is what a query names a table by - but
+	//! an alias is a property of this session, not of the file, and it moves in both directions: a
+	//! database can be detached and another attached in its place, and a database can be renamed with
+	//! ALTER DATABASE ... SET ALIAS TO. Keeping both directions is what lets SyncCatalogIdentity tell
+	//! those two apart, since only one of them means the policies recorded under the alias are still
+	//! the right ones.
+	unordered_map<string, idx_t> oid_by_catalog_name;
+	unordered_map<idx_t, string> catalog_name_by_oid;
 	atomic<idx_t> enabled_tables {0};
 	atomic<rls_bypass_check_t> bypass_check {RLSBypassFromSetting};
+	//! Whether bypass_check is the default, recorded rather than derived by comparing it against
+	//! &RLSBypassFromSetting: identical-code folding (--icf=all, /OPT:ICF) is allowed to give two
+	//! distinct functions the same address, so an embedder's check that compiled to the same
+	//! instructions could otherwise read back as "no check installed".
+	atomic<bool> bypass_check_is_default {true};
+	//! Incremented every time SetBypassCheck runs. A connection compares this against the value it
+	//! last saw to notice that the check has changed - installed, removed or swapped for another -
+	//! since it last asked, which is the signal it uses to forget an rls_bypass value it set for
+	//! itself before that point: see RLSForgetSessionBypassSetting. Starts at zero, so a database
+	//! nobody ever calls SetBypassCheck on never asks any connection to forget anything.
+	atomic<idx_t> bypass_check_generation {0};
+	//! Guards the window between a policy change validating against this instance's own snapshot and
+	//! that change committing. See TryBeginPolicyChange.
+	atomic<bool> policy_change_in_progress {false};
+	//! Monotone for the life of the instance: never cleared, not on DETACH and not when the
+	//! transaction that created a log rolls back. Clearing it on rollback would need to distinguish
+	//! "this instance's only sighting of a log was undone" from "some other transaction also saw one
+	//! and committed", which is not information this flag keeps; erring towards "there is a log to
+	//! protect" is the fail-closed direction, and the only cost of being wrong is that a query cannot
+	//! run unoptimized on a database that, it turns out, never kept one after all.
+	atomic<bool> policy_log_reachable {false};
 };
 
 //! Resolves a user-supplied table reference to a canonical key, throwing if the table does not

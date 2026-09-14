@@ -32,14 +32,31 @@ bool RLSBypassFromSetting(ClientContext &context);
 //! answer it happened to read.
 //!
 //! Replacing rather than combining: the installed check is the whole answer, and SET rls_bypass is
-//! refused from then on rather than silently ignored. Read the setting from the check if it should
-//! still count.
+//! refused from then on rather than silently ignored. `nullptr` means "go back to the default";
+//! any other function pointer - RLSBypassFromSetting passed explicitly included - means "this is
+//! the answer from now on", and the setting is refused either way once one has been installed.
+//! Read the setting from the check if it should still count.
 void RLSSetBypassCheck(DatabaseInstance &db, rls_bypass_check_t check);
 
-//! Whether this database still answers with RLSBypassFromSetting.
+//! Whether this database still answers with the default check rather than one installed by the
+//! embedder. Recorded when the check is installed rather than derived by comparing function
+//! pointers: identical-code folding (--icf=all, /OPT:ICF) is allowed to give two distinct functions
+//! the same address, so an embedder's check that happened to compile to the same instructions as
+//! RLSBypassFromSetting could otherwise read back as "no check installed".
 bool RLSBypassCheckIsDefault(ClientContext &context);
 
 //! Asks the question. The only caller that matters is the optimizer pass.
 bool RLSMayBypass(ClientContext &context);
+
+//! Clears this connection's own rls_bypass value, if it ever set one. Called from QueryBegin when
+//! the database's bypass check has changed - installed, removed or swapped for another - since this
+//! connection last asked, because a value it set for itself before that point may no longer mean
+//! what it meant, in either direction: a leftover `true` would grant bypass under a check that
+//! reads the setting, and a leftover `false` would deny it under one that used to ignore the
+//! setting and no longer does. Goes around the public setter on purpose - `context.config` and
+//! `LocalUserSettings::ClearSetting` are both public, and clearing the slot directly is what avoids
+//! calling back into RLSBypassSettingCallback, which refuses every SET and RESET of this setting
+//! once a check is installed and would refuse this too.
+void RLSForgetSessionBypassSetting(ClientContext &context);
 
 } // namespace duckdb

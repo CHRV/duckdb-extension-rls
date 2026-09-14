@@ -4,22 +4,26 @@
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
-#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_delete.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/operator/logical_create_table.hpp"
+#include "duckdb/planner/operator/logical_alter.hpp"
+#include "duckdb/planner/operator/logical_drop.hpp"
 #include "duckdb/planner/operator/logical_merge_into.hpp"
 #include "duckdb/common/enum_util.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/common/unordered_set.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_update.hpp"
+#include "rls/policy_persistence.hpp"
+#include "rls/policy_predicate.hpp"
 #include "rls/policy_store.hpp"
 #include "rls/policy_subplan.hpp"
 #include "rls/policy_transaction.hpp"
-#include "rls/bypass.hpp"
 #include "rls/write_check.hpp"
 
 namespace duckdb {
@@ -67,17 +71,6 @@ static void RewireOntoScan(Expression &expr, TableIndex scan_table_index, const 
 // Building the predicate
 //===--------------------------------------------------------------------===//
 
-static unique_ptr<Expression> CombineWith(unique_ptr<Expression> left, unique_ptr<Expression> right,
-                                          ExpressionType conjunction) {
-	if (!left) {
-		return right;
-	}
-	if (!right) {
-		return left;
-	}
-	return make_uniq<BoundConjunctionExpression>(conjunction, std::move(left), std::move(right));
-}
-
 //! Builds the predicate for one command following PostgreSQL semantics:
 //!     (permissive_1 OR permissive_2 OR ...) AND restrictive_1 AND restrictive_2 AND ...
 //! Returns a constant FALSE when no permissive policy applies to the command, so that enabling RLS
@@ -85,34 +78,18 @@ static unique_ptr<Expression> CombineWith(unique_ptr<Expression> left, unique_pt
 static unique_ptr<Expression> BuildCommandPredicate(ClientContext &context, const RLSTableState &state,
                                                     RLSCommand command, LogicalGet &get, TableCatalogEntry &table,
                                                     const string &table_alias, TableIndex scan_table_index) {
-	unique_ptr<Expression> permissive;
-	unique_ptr<Expression> restrictive;
-	bool has_permissive = false;
-
-	for (auto &policy : state.policies) {
-		if (!policy.AppliesTo(command)) {
-			continue;
-		}
-		// Deliberately not guarded by try/catch: a policy that no longer binds - because a column
-		// was renamed or dropped, say - has to fail the query rather than silently stop filtering.
-		auto bound = BindRLSExpression(context, policy.using_expr, table_alias, table.GetColumns());
-		auto mapping = EnsureColumnsProjected(get, bound.referenced_columns);
-		RewireOntoScan(*bound.expression, scan_table_index, mapping);
-
-		if (policy.permissive) {
-			has_permissive = true;
-			permissive =
-			    CombineWith(std::move(permissive), std::move(bound.expression), ExpressionType::CONJUNCTION_OR);
-		} else {
-			restrictive =
-			    CombineWith(std::move(restrictive), std::move(bound.expression), ExpressionType::CONJUNCTION_AND);
-		}
-	}
-
-	if (!has_permissive) {
-		return make_uniq<BoundConstantExpression>(Value::BOOLEAN(false));
-	}
-	return CombineWith(std::move(permissive), std::move(restrictive), ExpressionType::CONJUNCTION_AND);
+	return CombineRLSPolicies<unique_ptr<Expression>>(
+	    state, command,
+	    [&](const RLSPolicy &policy) -> unique_ptr<Expression> {
+		    // Deliberately not guarded by try/catch: a policy that no longer binds - because a
+		    // column was renamed or dropped, say - has to fail the query rather than silently stop
+		    // filtering.
+		    auto bound = BindRLSExpression(context, policy.using_expr, table_alias, table.GetColumns());
+		    auto mapping = EnsureColumnsProjected(get, bound.referenced_columns);
+		    RewireOntoScan(*bound.expression, scan_table_index, mapping);
+		    return std::move(bound.expression);
+	    },
+	    RLSCombineWith, make_uniq<BoundConstantExpression>(Value::BOOLEAN(false)));
 }
 
 //! A scan can be governed by more than one command's policies at once: the rows an UPDATE or
@@ -126,7 +103,7 @@ static unique_ptr<Expression> BuildRLSPredicate(ClientContext &context, const RL
 	unique_ptr<Expression> predicate;
 	for (auto command : commands) {
 		auto part = BuildCommandPredicate(context, state, command, get, table, table_alias, scan_table_index);
-		predicate = CombineWith(std::move(predicate), std::move(part), ExpressionType::CONJUNCTION_AND);
+		predicate = RLSCombineWith(std::move(predicate), std::move(part), ExpressionType::CONJUNCTION_AND);
 	}
 	return predicate;
 }
@@ -259,13 +236,83 @@ static void RefuseMergeIntoProtectedTable(OptimizerExtensionInput &input, Logica
 	    merge.table.name.GetIdentifierName());
 }
 
+//! The operation log is an ordinary table in an ordinary schema, which is what lets it be checkpointed
+//! and reopened - and also what would let a query create one in its place before the extension gets
+//! there. A log this build cannot read is refused rather than ignored, so such a table would fail
+//! every query against that database from the next open onwards, and no SQL would undo it. Refusing
+//! to create it is what keeps that out of reach; the extension creates its own through the catalog,
+//! not by planning a statement, so this never stands in its way.
+static void RefuseCreatingThePolicyLog(LogicalCreateTable &create) {
+	auto &base = create.info->Base();
+	RLSTableKey key;
+	key.catalog = create.schema.ParentCatalog().GetName().GetIdentifierName();
+	key.schema = create.schema.name.GetIdentifierName();
+	key.table = base.GetTableName().GetIdentifierName();
+	if (!RLSIsPolicyLog(key)) {
+		return;
+	}
+	throw PermissionException(
+	    "'%s.%s' is where row-level security keeps the policies of this database. It is created and "
+	    "written by the extension itself; a table of that name created here would be read as a damaged "
+	    "log and would fail every query against the database from the next time it is opened.",
+	    RLS_LOG_SCHEMA, RLS_LOG_TABLE);
+}
+
+//! Dropping the log is the one way SQL can stop enforcement without saying so: nothing changes in the
+//! running instance, because the policies are in memory, and the database comes back unprotected the
+//! next time it is opened. drop_policy() and DISABLE ROW LEVEL SECURITY say it out loud and are left
+//! alone; this does not, so it is refused. Dropping the schema is the same move by another name.
+static void RefuseDroppingThePolicyLog(LogicalDrop &drop) {
+	auto &name = drop.info->GetQualifiedName();
+	bool is_log = false;
+	if (drop.info->type == CatalogType::TABLE_ENTRY) {
+		RLSTableKey key;
+		key.schema = name.Schema().GetIdentifierName();
+		key.table = name.Name().GetIdentifierName();
+		is_log = RLSIsPolicyLog(key);
+	} else if (drop.info->type == CatalogType::SCHEMA_ENTRY) {
+		for (auto &component : name.Path()) {
+			is_log = is_log || StringUtil::CIEquals(component.GetIdentifierName(), RLS_LOG_SCHEMA);
+		}
+	}
+	if (!is_log) {
+		return;
+	}
+	throw PermissionException(
+	    "'%s.%s' is where row-level security keeps the policies of this database. Dropping it would leave "
+	    "every table in the database unprotected the next time it is opened, without changing anything now. "
+	    "Use drop_policy() or ALTER TABLE ... DISABLE ROW LEVEL SECURITY to stop enforcing a policy.",
+	    RLS_LOG_SCHEMA, RLS_LOG_TABLE);
+}
+
+//! Renaming the log, or taking a column off it, does what dropping it does: the running instance
+//! carries on from memory, and the next open finds no log or one it cannot read. Any ALTER naming
+//! something in the schema is refused - there is nothing in there for a user to alter.
+static void RefuseAlteringThePolicyLog(LogicalAlter &alter) {
+	auto &name = alter.info->GetQualifiedName();
+	if (!StringUtil::CIEquals(name.Schema().GetIdentifierName(), RLS_LOG_SCHEMA)) {
+		return;
+	}
+	throw PermissionException(
+	    "'%s' is where row-level security keeps the policies of this database, and is maintained by the "
+	    "extension rather than by SQL. Use drop_policy() or ALTER TABLE ... DISABLE ROW LEVEL SECURITY to "
+	    "stop enforcing a policy.",
+	    RLS_LOG_SCHEMA);
+}
+
 static void ApplyRLSToQueryPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan,
                                 RLSPlanState &rls_state) {
 	if (!plan) {
 		return;
 	}
 
-	if (IsUnhandledWriteOperator(plan->type)) {
+	auto &transaction_state = RLSTransactionState::Get(input.context);
+	// Refusing an operator like this is a promise that every other write is checked, which is not a
+	// promise this build makes to a connection that may bypass in the first place: such a connection
+	// has no WITH CHECK applied to it on any table, so an unchecked write through an unknown operator
+	// costs it nothing it did not already have. Failing the query here for that connection would only
+	// refuse a statement this build could otherwise run untouched, for a guarantee it was never given.
+	if (IsUnhandledWriteOperator(plan->type) && !transaction_state.MayBypass()) {
 		throw NotImplementedException(
 		    "row-level security cannot be enforced on %s: this statement modifies rows through a path this "
 		    "extension does not know how to check. Disable row-level security on the tables involved to run it.",
@@ -308,7 +355,7 @@ static void ApplyRLSToQueryPlan(OptimizerExtensionInput &input, unique_ptr<Logic
 			auto key = RLSTableKeyFor(*table);
 			RLSTableState state;
 			if (rls_state.expanding.count(key) == 0 &&
-			    RLSTransactionState::Get(input.context).TryGetEnabledState(input.context, key, state)) {
+			    transaction_state.TryGetEnabledState(input.context, key, state)) {
 				auto commands = CommandsForScan(rls_state, key, get);
 				if (NeedsSubplan(state, commands)) {
 					ReplaceScanWithPolicySubplan(input, plan, get, state, commands, *table);
@@ -351,20 +398,55 @@ static bool IsMaintenancePlan(const LogicalOperator &plan) {
 }
 
 static void RLSOptimizerEntryPoint(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+	auto &transaction_state = RLSTransactionState::Get(input.context);
+	// Belt and braces alongside registering state on every connection open at load time: a connection
+	// that reached the optimizer with no RLS state yet registered would otherwise never have had
+	// QueryBegin called on it at all, and would run its first statement against an empty in-memory
+	// store no matter what the policy log on disk says. EnsureQueryBegun makes up for a missed
+	// QueryBegin here, which is late - the plan behind `plan` was already built without whatever
+	// QueryBegin's optimizer-setting refusal would have caught - but the alternative is not catching
+	// it anywhere at all, and the loop at load time is what keeps this from being the common case.
+	//
+	// This has to run before MarkEnforcementRan, not after: QueryBegin resets enforcement_ran to
+	// false, so calling it afterwards would undo the mark and make OnFinalizePrepare refuse a query
+	// whose enforcement pass plainly did run - we are inside that pass right now. QueryBegin's own
+	// refusal for a query that would run unenforced cannot fire from here either, for the same
+	// reason: being inside the optimizer is proof the optimizer is running.
+	transaction_state.EnsureQueryBegun(input.context);
 	// Ahead of every early return below: what OnFinalizePrepare needs to know is whether this pass
 	// was reached at all, not whether it found anything to do. If extension optimizers are switched
 	// off database-wide after the query began, this line is what never runs.
-	RLSTransactionState::Get(input.context).MarkEnforcementRan();
+	transaction_state.MarkEnforcementRan();
 
-	if (!plan || IsMaintenancePlan(*plan)) {
+	if (!plan) {
 		return;
 	}
-	// A single early return, ahead of both the write checks and the read filters, so that bypassing
-	// is all or nothing: either the whole pass runs or the plan is left exactly as DuckDB built it.
-	// There is no partial state for a half-applied bypass to leave behind.
-	if (RLSMayBypass(input.context)) {
+	// Unconditional, and ahead of anywhere bypass is answered further down this pass, because this is
+	// not enforcement: a connection allowed to read and write protected tables unfiltered is still
+	// not allowed to put a table where the extension keeps its own state. CREATE TABLE is the root of
+	// its plan, so there is nothing to descend into.
+	if (plan->type == LogicalOperatorType::LOGICAL_CREATE_TABLE) {
+		RefuseCreatingThePolicyLog(plan->Cast<LogicalCreateTable>());
+	}
+	if (plan->type == LogicalOperatorType::LOGICAL_DROP) {
+		RefuseDroppingThePolicyLog(plan->Cast<LogicalDrop>());
+	}
+	if (plan->type == LogicalOperatorType::LOGICAL_ALTER) {
+		RefuseAlteringThePolicyLog(plan->Cast<LogicalAlter>());
+	}
+	if (IsMaintenancePlan(*plan)) {
 		return;
 	}
+	// The pass runs in full from here on, bypass or not: there is no early return for it any more.
+	// Whether this connection may bypass is answered per table, inside TryGetEnabledState, rather
+	// than by skipping the pass outright - and it is answered there for every table except the log,
+	// which is not what bypass is about and which TryGetEnabledState reports as enabled before it
+	// ever reaches the bypass question. A bypassing connection's plan therefore comes back unchanged
+	// for every ordinary table: ApplyRLSWriteChecks and ApplyRLSToQueryPlan below both call
+	// TryGetEnabledState and get false back for each one, exactly as they would for a table nobody
+	// ever enabled RLS on. There is still no partial state a half-applied bypass could leave behind,
+	// because for such a connection nothing about the plan is rewritten at all.
+	//
 	// No try/catch here on purpose: swallowing an error would turn a broken policy into an
 	// unfiltered table scan.
 	// The write checks go first: completing the row an update checks means adding columns to the

@@ -4,6 +4,7 @@
 
 #include "duckdb.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/main/connection_manager.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/planner/extension_callback.hpp"
@@ -26,8 +27,11 @@ public:
 };
 
 static void LoadInternal(ExtensionLoader &loader) {
-	// Policies live in the DatabaseInstance object cache rather than in SQL tables, so there is no
-	// schema to bootstrap here and no way for a query to reach or rewrite them.
+	// The policies a query is filtered by live in the DatabaseInstance object cache, so there is no
+	// way for a query to reach or rewrite them. Their persisted copy is a table in the database it
+	// protects, but nothing is bootstrapped here: the log is created by the first policy change that
+	// needs it, inside that change's own transaction, so a database nobody declares a policy on never
+	// grows one.
 	RegisterRLSFunctions(loader);
 
 	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
@@ -44,6 +48,14 @@ static void LoadInternal(ExtensionLoader &loader) {
 	Settings::Set<AllowParserOverrideExtensionSetting>(loader.GetDatabaseInstance(), SetScope::GLOBAL,
 	                                                   Value("STRICT"));
 	ExtensionCallback::Register(config, make_shared_ptr<RLSConnectionCallback>());
+	// The callback above only reaches a connection opened from here on. A client has to already hold
+	// an open connection to have issued LOAD rls in the first place, and an embedding application may
+	// have others open besides - none of them ever received OnConnectionOpened, so without this loop
+	// their next statement would run with no RLS state registered and no QueryBegin to replay the
+	// policy log. Walking the connection list once, right here, is what backfills them.
+	for (auto &connection : ConnectionManager::Get(loader.GetDatabaseInstance()).GetConnectionList()) {
+		RLSTransactionState::Get(*connection);
+	}
 }
 
 void RlsExtension::Load(ExtensionLoader &loader) {

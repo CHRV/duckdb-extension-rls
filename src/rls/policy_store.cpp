@@ -94,11 +94,7 @@ void ApplyRLSOperation(RLSTableState &state, const RLSOperation &operation) {
 	}
 }
 
-void RLSPolicyStore::Apply(const vector<RLSOperation> &operations) {
-	lock_guard<mutex> guard(store_lock);
-	for (auto &operation : operations) {
-		ApplyRLSOperation(tables[operation.key], operation);
-	}
+void RLSPolicyStore::RecomputeEnabledTables() {
 	idx_t enabled = 0;
 	for (auto &entry : tables) {
 		if (entry.second.enabled) {
@@ -108,16 +104,162 @@ void RLSPolicyStore::Apply(const vector<RLSOperation> &operations) {
 	enabled_tables = enabled;
 }
 
+void RLSPolicyStore::Apply(const vector<RLSOperation> &operations) {
+	lock_guard<mutex> guard(store_lock);
+	// Applied to copies first, and swapped in only once every operation in the batch has landed. The
+	// caller has already emptied its pending list by the time this runs, so there is nothing to retry
+	// with: an operation that threw halfway through would leave the store holding half a transaction
+	// for good. ApplyRLSOperation throws for an operation type it does not recognise, which nothing
+	// produces today and which a fifth enumerator would.
+	unordered_map<RLSTableKey, RLSTableState, RLSTableKeyHash> updated;
+	for (auto &operation : operations) {
+		auto entry = updated.find(operation.key);
+		if (entry == updated.end()) {
+			RLSTableState state;
+			auto existing = tables.find(operation.key);
+			if (existing != tables.end()) {
+				state = existing->second;
+			}
+			entry = updated.emplace(operation.key, std::move(state)).first;
+		}
+		ApplyRLSOperation(entry->second, operation);
+	}
+	for (auto &entry : updated) {
+		tables[entry.first] = std::move(entry.second);
+	}
+	RecomputeEnabledTables();
+}
+
 bool RLSPolicyStore::HasEnabledTable() const {
 	return enabled_tables > 0;
 }
 
+bool RLSPolicyStore::CatalogLoaded(idx_t oid) {
+	lock_guard<mutex> guard(store_lock);
+	return loaded_catalogs.find(oid) != loaded_catalogs.end();
+}
+
+void RLSPolicyStore::MarkCatalogLoaded(idx_t oid, int64_t next_sequence) {
+	lock_guard<mutex> guard(store_lock);
+	// Two connections racing on their first query both replay, and both land here. Keeping the
+	// higher sequence number is what stops the loser from handing out numbers already in the log.
+	auto entry = loaded_catalogs.find(oid);
+	if (entry == loaded_catalogs.end()) {
+		loaded_catalogs[oid] = next_sequence;
+		return;
+	}
+	entry->second = MaxValue<int64_t>(entry->second, next_sequence);
+}
+
+int64_t RLSPolicyStore::ReserveLogSequence(idx_t oid, idx_t count) {
+	lock_guard<mutex> guard(store_lock);
+	auto &next = loaded_catalogs[oid];
+	auto first = next;
+	next += NumericCast<int64_t>(count);
+	return first;
+}
+
+void RLSPolicyStore::SyncCatalogIdentity(const string &name, idx_t oid) {
+	lock_guard<mutex> guard(store_lock);
+
+	auto by_name = oid_by_catalog_name.find(name);
+	if (by_name != oid_by_catalog_name.end() && by_name->second == oid) {
+		// The common case: this alias still names the database it named last time this was asked.
+		return;
+	}
+
+	bool changed = false;
+	if (by_name != oid_by_catalog_name.end() && by_name->second != oid) {
+		// The alias now names a different database - it was detached and something else attached in
+		// its place. Everything recorded under it belongs to the database that is gone, and nothing
+		// will ever ask for it again under the old oid, since DatabaseManager::NextOid only increments.
+		auto stale_oid = by_name->second;
+		for (auto it = tables.begin(); it != tables.end();) {
+			if (it->first.catalog == name) {
+				it = tables.erase(it);
+			} else {
+				++it;
+			}
+		}
+		catalog_name_by_oid.erase(stale_oid);
+		loaded_catalogs.erase(stale_oid);
+		changed = true;
+	}
+
+	auto by_oid = catalog_name_by_oid.find(oid);
+	if (by_oid != catalog_name_by_oid.end() && by_oid->second != name) {
+		// The same database has been renamed with ALTER DATABASE ... SET ALIAS TO. It is the same file
+		// with the same policies, so its entries are re-keyed to the new alias rather than dropped, and
+		// loaded_catalogs is left alone - the log has already been replayed and the oid has not changed.
+		// The rename is collected into a side vector rather than re-inserted while iterating: inserting
+		// into an unordered_map mid-traversal can trigger a rehash, which would invalidate `it` along
+		// with every other iterator into the entries not yet visited.
+		auto old_name = by_oid->second;
+		vector<pair<RLSTableKey, RLSTableState>> renamed;
+		for (auto it = tables.begin(); it != tables.end();) {
+			if (it->first.catalog == old_name) {
+				auto key = it->first;
+				key.catalog = name;
+				renamed.emplace_back(std::move(key), std::move(it->second));
+				it = tables.erase(it);
+			} else {
+				++it;
+			}
+		}
+		for (auto &entry : renamed) {
+			tables[std::move(entry.first)] = std::move(entry.second);
+		}
+		oid_by_catalog_name.erase(old_name);
+		changed = true;
+	}
+
+	if (changed) {
+		RecomputeEnabledTables();
+	}
+
+	oid_by_catalog_name[name] = oid;
+	catalog_name_by_oid[oid] = name;
+}
+
 void RLSPolicyStore::SetBypassCheck(rls_bypass_check_t check) {
 	bypass_check = check ? check : RLSBypassFromSetting;
+	// Recorded here, at the one place that ever changes the check, rather than derived later by
+	// comparing pointers - see the field comment on bypass_check_is_default for why that comparison
+	// is not safe to make.
+	bypass_check_is_default = check == nullptr;
+	// Bumped unconditionally, including when the new check is the same pointer as the old one: what
+	// matters to a connection deciding whether to forget its own setting is whether this ran again,
+	// not whether the answer actually changed.
+	bypass_check_generation++;
 }
 
 rls_bypass_check_t RLSPolicyStore::GetBypassCheck() const {
 	return bypass_check;
+}
+
+bool RLSPolicyStore::BypassCheckIsDefault() const {
+	return bypass_check_is_default;
+}
+
+idx_t RLSPolicyStore::GetBypassCheckGeneration() const {
+	return bypass_check_generation;
+}
+
+bool RLSPolicyStore::TryBeginPolicyChange() {
+	bool expected = false;
+	return policy_change_in_progress.compare_exchange_strong(expected, true);
+}
+
+void RLSPolicyStore::EndPolicyChange() {
+	policy_change_in_progress = false;
+}
+
+void RLSPolicyStore::MarkPolicyLogReachable() {
+	policy_log_reachable = true;
+}
+
+bool RLSPolicyStore::HasReachablePolicyLog() const {
+	return policy_log_reachable;
 }
 
 bool RLSPolicyStore::TryGetState(const RLSTableKey &key, RLSTableState &result) {

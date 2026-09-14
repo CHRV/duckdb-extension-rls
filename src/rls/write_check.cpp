@@ -5,7 +5,6 @@
 #include "duckdb/common/unordered_set.hpp"
 #include "duckdb/parser/statement/insert_statement.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
-#include "duckdb/planner/expression/bound_conjunction_expression.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
@@ -14,6 +13,7 @@
 #include "duckdb/planner/operator/logical_update.hpp"
 #include "rls/check_subplan.hpp"
 #include "rls/policy_functions.hpp"
+#include "rls/policy_predicate.hpp"
 #include "rls/policy_store.hpp"
 #include "rls/policy_transaction.hpp"
 #include "rls/rls_optimizer.hpp"
@@ -144,6 +144,7 @@ static bool CompleteUpdateRow(LogicalUpdate &update) {
 		}
 	}
 
+	auto first_inserted = insert_at;
 	for (auto &column : columns.Physical()) {
 		if (assigned.count(column.Physical()) > 0) {
 			continue;
@@ -156,6 +157,22 @@ static bool CompleteUpdateRow(LogicalUpdate &update) {
 		    make_uniq<BoundColumnRefExpression>(column.Type(), ColumnBinding(get->table_index, ProjectionIndex(position))));
 		update.columns.push_back(column.Physical());
 		insert_at++;
+	}
+	auto added = insert_at - first_inserted;
+	// update.old_row_columns holds absolute positions into this same projection - see
+	// Binder::BindOldRowCapture, which pushes proj.expressions.size() for each column of the
+	// pre-update image it appends after the SET expressions and before the row id. The loop above
+	// spliced `added` columns into the projection starting at first_inserted, which shifted
+	// everything already sitting at or after that point right by `added`; the recorded positions
+	// have to shift the same way, or they name whatever now sits one or more slots to their left.
+	// This is a tripwire for the day DuckDB supports UPDATE ... FOR EACH ROW triggers (see
+	// IsUnhandledWriteOperator): capture_old_rows is only ever set by trigger expansion, and this
+	// build refuses that statement outright in bind_create.cpp, so old_row_columns is always empty
+	// today and this loop never runs.
+	for (auto &position : update.old_row_columns) {
+		if (position >= first_inserted) {
+			position += added;
+		}
 	}
 	proj.ResolveOperatorTypes();
 	update.update_is_del_and_insert = true;
@@ -194,52 +211,25 @@ static void RewireOntoNewRow(unique_ptr<Expression> &expr, const vector<idx_t> &
 	});
 }
 
-static unique_ptr<Expression> CombineWith(unique_ptr<Expression> left, unique_ptr<Expression> right,
-                                          ExpressionType conjunction) {
-	if (!left) {
-		return right;
-	}
-	if (!right) {
-		return left;
-	}
-	return make_uniq<BoundConjunctionExpression>(conjunction, std::move(left), std::move(right));
-}
-
 //! Combines the applicable WITH CHECK expressions the same way the read path combines USING:
 //! permissive OR-ed, restrictive AND-ed on top, and a constant FALSE when nothing grants the
 //! write.
 static unique_ptr<Expression> BuildCheckPredicate(ClientContext &context, const RLSTableState &state,
                                                   RLSCommand command, TableCatalogEntry &table,
                                                   const NewRowLayout &layout) {
-	unique_ptr<Expression> permissive;
-	unique_ptr<Expression> restrictive;
-	bool has_permissive = false;
-
-	for (auto &policy : state.policies) {
-		if (!policy.AppliesTo(command)) {
-			continue;
-		}
-		// PostgreSQL falls back to the USING expression when a policy declares no WITH CHECK, so
-		// that a policy cannot be used to write rows it would then hide. A subquery in either one
-		// never reaches here - CheckNeedsSubplan routes the whole predicate to the binder instead.
-		auto &expression = policy.check_expr.empty() ? policy.using_expr : policy.check_expr;
-		auto bound = BindRLSExpression(context, expression, table.name.GetIdentifierName(), table.GetColumns());
-		RewireOntoNewRow(bound.expression, bound.referenced_columns, layout, table, policy.name);
-
-		if (policy.permissive) {
-			has_permissive = true;
-			permissive =
-			    CombineWith(std::move(permissive), std::move(bound.expression), ExpressionType::CONJUNCTION_OR);
-		} else {
-			restrictive =
-			    CombineWith(std::move(restrictive), std::move(bound.expression), ExpressionType::CONJUNCTION_AND);
-		}
-	}
-
-	if (!has_permissive) {
-		return make_uniq<BoundConstantExpression>(Value::BOOLEAN(false));
-	}
-	return CombineWith(std::move(permissive), std::move(restrictive), ExpressionType::CONJUNCTION_AND);
+	return CombineRLSPolicies<unique_ptr<Expression>>(
+	    state, command,
+	    [&](const RLSPolicy &policy) -> unique_ptr<Expression> {
+		    // PostgreSQL falls back to the USING expression when a policy declares no WITH CHECK,
+		    // so that a policy cannot be used to write rows it would then hide. A subquery in
+		    // either one never reaches here - CheckNeedsSubplan routes the whole predicate to the
+		    // binder instead.
+		    auto &expression = policy.check_expr.empty() ? policy.using_expr : policy.check_expr;
+		    auto bound = BindRLSExpression(context, expression, table.name.GetIdentifierName(), table.GetColumns());
+		    RewireOntoNewRow(bound.expression, bound.referenced_columns, layout, table, policy.name);
+		    return std::move(bound.expression);
+	    },
+	    RLSCombineWith, make_uniq<BoundConstantExpression>(Value::BOOLEAN(false)));
 }
 
 //! For an UPDATE, the rows that reach the write have already passed the read filter, which was

@@ -13,6 +13,7 @@
 #include "duckdb/planner/operator/logical_update.hpp"
 #include "duckdb/planner/subquery/flatten_dependent_join.hpp"
 #include "rls/policy_functions.hpp"
+#include "rls/policy_predicate.hpp"
 #include "rls/policy_subplan.hpp"
 
 namespace duckdb {
@@ -34,28 +35,16 @@ bool CheckNeedsSubplan(const RLSTableState &state, RLSCommand command) {
 //! policy applies to the command. A policy with no WITH CHECK falls back to its USING expression,
 //! as in PostgreSQL, so that a policy cannot write rows it would then hide.
 static string RenderCheckPredicate(const RLSTableState &state, RLSCommand command) {
-	string permissive;
-	string restrictive;
-	bool has_permissive = false;
-
-	for (auto &policy : state.policies) {
-		if (!policy.AppliesTo(command)) {
-			continue;
-		}
-		auto &expression = policy.check_expr.empty() ? policy.using_expr : policy.check_expr;
-		auto &target = policy.permissive ? permissive : restrictive;
-		if (!target.empty()) {
-			target += policy.permissive ? " OR " : " AND ";
-		}
-		target += "(" + expression + ")";
-		has_permissive = has_permissive || policy.permissive;
-	}
-
-	auto predicate = has_permissive ? "(" + permissive + ")" : string("false");
-	if (!restrictive.empty()) {
-		predicate += " AND (" + restrictive + ")";
-	}
-	return predicate;
+	return CombineRLSPolicies<string>(
+	    state, command,
+	    [&](const RLSPolicy &policy) {
+		    auto &expression = policy.check_expr.empty() ? policy.using_expr : policy.check_expr;
+		    return "(" + expression + ")";
+	    },
+	    [](string left, string right, ExpressionType conjunction) {
+		    return "(" + left + (conjunction == ExpressionType::CONJUNCTION_AND ? " AND " : " OR ") + right + ")";
+	    },
+	    string("false"));
 }
 
 //! The slot holding the scan of the table the check was bound against, so it can be swapped out.

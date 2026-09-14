@@ -8,6 +8,7 @@
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/subquery/flatten_dependent_join.hpp"
+#include "rls/policy_predicate.hpp"
 
 namespace duckdb {
 
@@ -15,27 +16,12 @@ namespace duckdb {
 //! permissive policies OR-ed, restrictive ones AND-ed on top, and a constant FALSE when nothing
 //! grants access to the command.
 static string RenderCommandPredicate(const RLSTableState &state, RLSCommand command) {
-	string permissive;
-	string restrictive;
-	bool has_permissive = false;
-
-	for (auto &policy : state.policies) {
-		if (!policy.AppliesTo(command)) {
-			continue;
-		}
-		auto &target = policy.permissive ? permissive : restrictive;
-		if (!target.empty()) {
-			target += policy.permissive ? " OR " : " AND ";
-		}
-		target += "(" + policy.using_expr + ")";
-		has_permissive = has_permissive || policy.permissive;
-	}
-
-	auto predicate = has_permissive ? "(" + permissive + ")" : string("false");
-	if (!restrictive.empty()) {
-		predicate += " AND (" + restrictive + ")";
-	}
-	return predicate;
+	return CombineRLSPolicies<string>(
+	    state, command, [&](const RLSPolicy &policy) { return "(" + policy.using_expr + ")"; },
+	    [](string left, string right, ExpressionType conjunction) {
+		    return "(" + left + (conjunction == ExpressionType::CONJUNCTION_AND ? " AND " : " OR ") + right + ")";
+	    },
+	    string("false"));
 }
 
 //! Each command's policies are combined on their own and the results AND-ed, matching the

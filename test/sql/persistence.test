@@ -1,0 +1,266 @@
+# name: test/sql/persistence.test
+# description: Policies are written down, and are in force again when the database is reopened
+# group: [rls]
+
+load {TEST_DIR}/rls_persistence.db
+
+require rls
+
+statement ok
+CREATE TABLE docs (id INTEGER, owner VARCHAR, title VARCHAR);
+
+statement ok
+INSERT INTO docs VALUES (1, 'alice', 'a1'), (2, 'bob', 'b1'), (3, 'alice', 'a2');
+
+statement ok
+CALL enable_rls('docs');
+
+statement ok
+CALL create_policy('own_rows', 'docs', 'owner = getvariable(''app_user'')');
+
+statement ok
+CALL create_policy('no_drafts', 'docs', 'title NOT LIKE ''draft%''', permissive=false, command='SELECT');
+
+# A file-backed database says so, which is what makes the in-memory case below legible
+query I
+SELECT persisted FROM rls_tables() WHERE table_name = 'docs';
+----
+true
+
+restart
+
+require rls
+
+# The very first statement after reopening is already enforced: the log is replayed before anything
+# is planned, so there is no window in which the table reads unprotected.
+query I
+SELECT count(*) FROM docs;
+----
+0
+
+statement ok
+SET VARIABLE app_user = 'alice';
+
+query I
+SELECT title FROM docs ORDER BY 1;
+----
+a1
+a2
+
+# Both policies came back, with their options rather than the defaults
+query IIII
+SELECT policy_name, permissive, command, using_expression FROM rls_policies() ORDER BY policy_name;
+----
+no_drafts	false	SELECT	title NOT LIKE 'draft%'
+own_rows	true	ALL	owner = getvariable('app_user')
+
+query II
+SELECT rls_enabled, policy_count FROM rls_tables() WHERE table_name = 'docs';
+----
+true	2
+
+# Dropping a policy is written down too
+statement ok
+CALL drop_policy('no_drafts', 'docs');
+
+restart
+
+require rls
+
+statement ok
+SET VARIABLE app_user = 'alice';
+
+query I
+SELECT policy_name FROM rls_policies();
+----
+own_rows
+
+# So is switching RLS off, which must not come back on
+statement ok
+ALTER TABLE docs DISABLE ROW LEVEL SECURITY
+
+restart
+
+require rls
+
+query I
+SELECT count(*) FROM docs;
+----
+3
+
+query I
+SELECT rls_enabled FROM rls_tables() WHERE table_name = 'docs';
+----
+false
+
+# A rolled back declaration leaves nothing behind, in the file as in memory
+statement ok
+BEGIN
+
+statement ok
+CALL enable_rls('docs')
+
+statement ok
+CALL create_policy('rolled_back', 'docs', 'false')
+
+statement ok
+ROLLBACK
+
+restart
+
+require rls
+
+# own_rows is still there - disabling RLS keeps the policies - and the rolled back one never was
+query I
+SELECT policy_name FROM rls_policies();
+----
+own_rows
+
+query I
+SELECT rls_enabled FROM rls_tables() WHERE table_name = 'docs';
+----
+false
+
+# The log is protected by the extension whose policies it holds: enabled, with no policy at all
+statement ok
+CALL enable_rls('docs')
+
+query I
+SELECT count(*) FROM __rls.policy_log;
+----
+0
+
+statement error
+INSERT INTO __rls.policy_log VALUES (99, 'ADD_POLICY', 'main', 'docs', 'planted', 'true', NULL, true, 'ALL', false, false);
+----
+new row violates row-level security policy
+
+statement ok
+UPDATE __rls.policy_log SET operation = 'DISABLE'
+
+statement ok
+DELETE FROM __rls.policy_log
+
+# The three ways to stop enforcing without saying so are refused: put a table this build cannot read
+# where the log goes, take the log away, or rename it out from under the next open. Each leaves the
+# running instance filtering exactly as before, so nothing would look wrong until the database is
+# reopened - and drop_policy() and DISABLE ROW LEVEL SECURITY already say it out loud.
+statement error
+CREATE TABLE __rls.policy_log (x INTEGER)
+----
+where row-level security keeps the policies
+
+statement error
+CREATE TABLE __rls.policy_log AS SELECT 1 AS x
+----
+where row-level security keeps the policies
+
+statement error
+DROP TABLE __rls.policy_log
+----
+where row-level security keeps the policies
+
+statement error
+DROP SCHEMA __rls CASCADE
+----
+where row-level security keeps the policies
+
+statement error
+ALTER TABLE __rls.policy_log RENAME TO junk
+----
+where row-level security keeps the policies
+
+statement error
+ALTER TABLE __rls.policy_log DROP COLUMN seq
+----
+where row-level security keeps the policies
+
+# Not even a connection that may bypass: reading and writing protected tables unfiltered is not the
+# same authority as putting a table where the extension keeps its own state - and that now holds for
+# rows as much as it already held for the catalog. A bypassing connection reads no row of the log
+# and writes none, exactly like anyone else; the queries against docs below, in the same breath,
+# check that this narrowing left bypass working normally for an ordinary table.
+statement ok
+SET rls_bypass = true
+
+statement error
+DROP TABLE __rls.policy_log
+----
+where row-level security keeps the policies
+
+query I
+SELECT count(*) FROM __rls.policy_log;
+----
+0
+
+statement error
+INSERT INTO __rls.policy_log VALUES (99, 'ADD_POLICY', 'main', 'docs', 'planted', 'true', NULL, true, 'ALL', false, false);
+----
+new row violates row-level security policy
+
+statement ok
+UPDATE __rls.policy_log SET operation = 'DISABLE'
+
+statement ok
+DELETE FROM __rls.policy_log
+
+# app_user has been unset since the last restart, so own_rows would show nothing without bypass;
+# with it, every row of docs is visible and no filter applies, exactly as bypass did earlier in
+# this file. The log staying at 0 above while this reads every row is the point of this block.
+query I
+SELECT count(*) FROM docs;
+----
+3
+
+statement ok
+RESET rls_bypass
+
+# And the log takes no policy of its own - it is protected by being the log
+statement error
+CALL enable_rls('__rls.policy_log')
+----
+takes no policy of its own
+
+statement error
+CALL create_policy('p', '__rls.policy_log', 'true')
+----
+takes no policy of its own
+
+# Hole B: disabling row-level security on every table - the only one here is docs - leaves nothing
+# protected in the ordinary sense, but the log is still there, and it is enforced for every
+# connection regardless of what is or is not enabled on any table. So running with the optimizer
+# switched off is refused here exactly as it would be with a table protected, rather than reaching
+# the log the moment nothing else is.
+statement ok
+CALL disable_rls('docs')
+
+statement ok
+PRAGMA disable_optimizer;
+
+statement error
+SELECT count(*) FROM __rls.policy_log;
+----
+row-level security
+
+# RefuseUnenforced puts enable_optimizer back before failing the query, exactly as it does when a
+# table is protected, so this next statement already runs optimized and reads the log as anyone
+# else would.
+query I
+SELECT count(*) FROM __rls.policy_log;
+----
+0
+
+# Put back what this block disabled, so the rest of the file - and the final restart below - still
+# hold.
+statement ok
+CALL enable_rls('docs')
+
+# Neither the update nor the delete reached a row, so the policies are still there
+restart
+
+require rls
+
+query I
+SELECT rls_enabled FROM rls_tables() WHERE table_name = 'docs';
+----
+true
