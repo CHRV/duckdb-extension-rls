@@ -366,6 +366,7 @@ connection's included: every other query keeps running, and `DETACH` is the way 
 | `attach_identity.test` | An alias reused for a different database, and a database renamed with `ALTER DATABASE ... SET ALIAS TO` |
 | `attach_rename_pending.test` | Policy changes not yet committed when their database is renamed, from the same connection or another |
 | `policy_log_damage.test` | Nothing created in the log's schema from SQL, optimizer or not, `EXPLAIN ANALYZE` included |
+| `prepared.test` | Prepared reads and writes, enforced once by the planner that plans their body |
 | `triggers.test` | Trigger bodies reading or writing protected tables, and the pre-update image an `OLD TABLE` trigger reads |
 
 The filter is keyed off the bound catalog entry rather than the scan function name, so index scans

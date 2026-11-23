@@ -479,11 +479,17 @@ static void RLSPostBindEntryPoint(PlannerExtensionInput &input, BoundStatement &
 	if (!plan) {
 		return;
 	}
+	auto &root = ExplainedStatement(*plan);
+	// PREPARE, and an EXECUTE that re-plans, hold a body planned by a Planner of their own
+	// (bind_prepare.cpp, bind_execute.cpp), which ran this pass on it already. Walking it again would
+	// apply every policy twice.
+	if (root.type == LogicalOperatorType::LOGICAL_PREPARE || root.type == LogicalOperatorType::LOGICAL_EXECUTE) {
+		return;
+	}
 	// Unconditional, and ahead of anywhere bypass is answered further down this pass, because this is
 	// not enforcement: a connection allowed to read and write protected tables unfiltered is still
 	// not allowed to put anything where the extension keeps its own state. A DDL statement is the
 	// root of its plan, so there is nothing to descend into.
-	auto &root = ExplainedStatement(*plan);
 	RefuseCreatingInThePolicyLogSchema(root);
 	switch (root.type) {
 	case LogicalOperatorType::LOGICAL_DROP:
