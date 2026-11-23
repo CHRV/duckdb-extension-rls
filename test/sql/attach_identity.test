@@ -227,3 +227,39 @@ DETACH alias_two;
 
 statement ok
 DETACH unrelated;
+
+# DETACH straight after ATTACH: reading the log for that statement must not leave the statement's own
+# transaction holding the database it is about to detach.
+statement ok
+ATTACH '{TEST_DIR}/attach_then_detach.db' AS fresh;
+
+statement ok
+CREATE TABLE fresh.t (id INTEGER);
+
+statement ok
+CALL enable_rls('fresh.main.t');
+
+statement ok
+DETACH fresh;
+
+statement ok
+ATTACH '{TEST_DIR}/attach_then_detach.db' AS fresh;
+
+statement ok
+DETACH fresh;
+
+statement ok
+ATTACH '{TEST_DIR}/attach_then_detach.db' AS fresh;
+
+query I
+SELECT count(*) FROM fresh.t;
+----
+0
+
+query I
+SELECT count(*) FROM rls_tables() WHERE database_name = 'fresh' AND rls_enabled;
+----
+1
+
+statement ok
+DETACH fresh;

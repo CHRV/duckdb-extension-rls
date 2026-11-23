@@ -17,6 +17,7 @@
 #include "duckdb/storage/table/scan_state.hpp"
 #include "duckdb/common/enums/database_modification_type.hpp"
 #include "duckdb/transaction/duck_transaction.hpp"
+#include "duckdb/transaction/duck_transaction_manager.hpp"
 #include "duckdb/transaction/meta_transaction.hpp"
 
 #include <algorithm>
@@ -143,10 +144,24 @@ static optional_ptr<CatalogEntry> FindLogEntry(ClientContext &context, Catalog &
 	return Catalog::GetEntry(context, lookup, OnEntryNotFound::RETURN_NULL);
 }
 
+//! The same lookup inside a transaction the caller started on that database itself.
+static optional_ptr<CatalogEntry> FindLogEntry(Catalog &catalog, DuckTransaction &transaction) {
+	auto view = transaction.GetSnapshotView();
+	CatalogTransaction catalog_transaction(catalog.GetDatabase(), view.transaction_id, view.visibility_bound);
+	catalog_transaction.transaction = &transaction;
+	auto schema = catalog.LookupSchema(catalog_transaction,
+	                                   EntryLookupInfo(CatalogType::SCHEMA_ENTRY, Identifier(RLS_LOG_SCHEMA)),
+	                                   OnEntryNotFound::RETURN_NULL);
+	if (!schema) {
+		return nullptr;
+	}
+	return schema->LookupEntry(catalog_transaction,
+	                           EntryLookupInfo(CatalogType::TABLE_ENTRY, Identifier(RLS_LOG_TABLE)));
+}
+
 //! The log table, or nothing. Something else under the log's name is not a log: the name is taken
 //! in the table namespace, so no log table can have been there alongside it.
-static optional_ptr<TableCatalogEntry> FindLogTable(ClientContext &context, Catalog &catalog) {
-	auto entry = FindLogEntry(context, catalog);
+static optional_ptr<TableCatalogEntry> AsLogTable(optional_ptr<CatalogEntry> entry) {
 	if (!entry || entry->type != CatalogType::TABLE_ENTRY) {
 		return nullptr;
 	}
@@ -184,7 +199,7 @@ static TableCatalogEntry &GetOrCreateLogTable(ClientContext &context, Catalog &c
 	table_info->on_conflict = OnCreateConflict::IGNORE_ON_CONFLICT;
 	catalog.CreateTable(context, std::move(table_info));
 
-	auto created = FindLogTable(context, catalog);
+	auto created = AsLogTable(FindLogEntry(context, catalog));
 	if (!created) {
 		throw InternalException("Failed to create the RLS policy log in database '%s'",
 		                        catalog.GetName().GetIdentifierName());
@@ -213,12 +228,11 @@ static bool BoolOrFalse(const Value &value) {
 //! second one can be started, and it keeps the read outside the enforcement the log itself is under.
 //! Returns the operations in replay order, and sets `next_seq` to the first sequence number the log
 //! has not used.
-static vector<RLSOperation> ReadLog(ClientContext &context, Catalog &catalog, TableCatalogEntry &table_entry,
-                                    int64_t &next_seq) {
+static vector<RLSOperation> ReadLog(ClientContext &context, Catalog &catalog, DuckTransaction &transaction,
+                                    TableCatalogEntry &table_entry, int64_t &next_seq) {
 	vector<pair<int64_t, RLSOperation>> result;
 	auto &duck_table = table_entry.Cast<DuckTableEntry>();
 	auto &storage = duck_table.GetStorage();
-	auto &transaction = DuckTransaction::Get(context, catalog);
 
 	// A log written by a later version may carry columns this build has never heard of, and reading
 	// the ones it knows by position is what lets it replay such a log instead of refusing it. Fewer
@@ -309,12 +323,9 @@ static vector<RLSOperation> ReadLog(ClientContext &context, Catalog &catalog, Ta
 //! Replays one database's log into the store, once per instance. Applied straight to the committed
 //! state rather than through the transaction: these operations were committed before this database
 //! was opened, and a rollback of the statement that happened to trigger the load must not undo them.
-static void LoadCatalog(ClientContext &context, Catalog &catalog) {
+static void LoadCatalogIn(ClientContext &context, Catalog &catalog, DuckTransaction &transaction) {
 	auto &store = RLSPolicyStore::Get(context);
-	if (store.CatalogLoaded(catalog.GetOid())) {
-		return;
-	}
-	auto table_entry = FindLogTable(context, catalog);
+	auto table_entry = AsLogTable(FindLogEntry(catalog, transaction));
 	if (!table_entry) {
 		// No log: either nothing was ever declared on this database, or the log was dropped. Both
 		// read the same from here, and both leave the database's tables unprotected.
@@ -327,12 +338,30 @@ static void LoadCatalog(ClientContext &context, Catalog &catalog) {
 	store.MarkPolicyLogReachable();
 
 	int64_t next_seq;
-	auto operations = ReadLog(context, catalog, *table_entry, next_seq);
+	auto operations = ReadLog(context, catalog, transaction, *table_entry, next_seq);
 	// Replaying a log twice lands on the same state - an ADD replaces by name, a DROP of what is not
 	// there does nothing - so two connections racing on their first query cost a second replay and
 	// nothing else.
 	store.Apply(operations);
 	store.MarkCatalogLoaded(catalog.GetOid(), next_seq);
+}
+
+//! Reads the log in a read-only transaction of its own rather than the statement's. A transaction
+//! that has touched a database cannot DETACH it, and the statement that triggered the load may be
+//! that very DETACH, run on a database just attached.
+static void LoadCatalog(ClientContext &context, Catalog &catalog) {
+	if (RLSPolicyStore::Get(context).CatalogLoaded(catalog.GetOid())) {
+		return;
+	}
+	auto &manager = DuckTransactionManager::Get(catalog.GetAttached());
+	auto &transaction = manager.StartTransaction(context).Cast<DuckTransaction>();
+	try {
+		LoadCatalogIn(context, catalog, transaction);
+	} catch (...) {
+		manager.RollbackTransaction(transaction);
+		throw;
+	}
+	manager.RollbackTransaction(transaction);
 }
 
 void RLSLoadPersistedPolicies(ClientContext &context, RLSCatalogMemo &memo) {
@@ -352,8 +381,7 @@ void RLSLoadPersistedPolicies(ClientContext &context, RLSCatalogMemo &memo) {
 		// attached under an alias a file database used to answer to would otherwise inherit that
 		// file's policies, which is the same bug by another route.
 		store.SyncCatalogIdentity(name, oid);
-		// A log that could not be read is not read again: SQL cannot repair it, and every attempt opens
-		// a transaction on the database, which is enough to make DETACH - the way out - refuse.
+		// A log that could not be read is not read again: SQL cannot repair it, and DETACH is the way out.
 		if (IsDuckFileCatalog(catalog) && !store.IsLogUnreadable(oid)) {
 			try {
 				LoadCatalog(context, catalog);
