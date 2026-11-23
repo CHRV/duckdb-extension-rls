@@ -149,25 +149,18 @@ static bool CompleteUpdateRow(LogicalUpdate &update) {
 			continue;
 		}
 		auto position = EnsureScanProjectsColumn(*get, column.Logical().index);
-		update.expressions.push_back(
-		    make_uniq<BoundColumnRefExpression>(column.Type(), ColumnBinding(proj.table_index, ProjectionIndex(insert_at))));
-		proj.expressions.insert(
-		    proj.expressions.begin() + NumericCast<int64_t>(insert_at),
-		    make_uniq<BoundColumnRefExpression>(column.Type(), ColumnBinding(get->table_index, ProjectionIndex(position))));
+		ColumnBinding update_binding(proj.table_index, ProjectionIndex(insert_at));
+		ColumnBinding scan_binding(get->table_index, ProjectionIndex(position));
+		update.expressions.push_back(make_uniq<BoundColumnRefExpression>(column.Type(), update_binding));
+		proj.expressions.insert(proj.expressions.begin() + NumericCast<int64_t>(insert_at),
+		                        make_uniq<BoundColumnRefExpression>(column.Type(), scan_binding));
 		update.columns.push_back(column.Physical());
 		insert_at++;
 	}
 	auto added = insert_at - first_inserted;
-	// update.old_row_columns holds absolute positions into this same projection - see
-	// Binder::BindOldRowCapture, which pushes proj.expressions.size() for each column of the
-	// pre-update image it appends after the SET expressions and before the row id. The loop above
-	// spliced `added` columns into the projection starting at first_inserted, which shifted
-	// everything already sitting at or after that point right by `added`; the recorded positions
-	// have to shift the same way, or they name whatever now sits one or more slots to their left.
-	// This is a tripwire for the day DuckDB supports UPDATE ... FOR EACH ROW triggers (see
-	// IsUnhandledWriteOperator): capture_old_rows is only ever set by trigger expansion, and this
-	// build refuses that statement outright in bind_create.cpp, so old_row_columns is always empty
-	// today and this loop never runs.
+	// old_row_columns holds absolute positions into this projection: the pre-update image an AFTER
+	// UPDATE trigger with REFERENCING OLD TABLE reads (Binder::BindOldRowCapture). The columns spliced
+	// in above shifted it right by `added`.
 	for (auto &position : update.old_row_columns) {
 		if (position >= first_inserted) {
 			position += added;

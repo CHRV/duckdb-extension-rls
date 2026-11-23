@@ -123,7 +123,8 @@ static void WrapGetWithRLSFilter(OptimizerExtensionInput &input, unique_ptr<Logi
 	auto scan_table_index = input.optimizer.binder.GenerateTableIndex();
 	get.table_index = scan_table_index;
 
-	auto predicate = BuildRLSPredicate(input.context, state, commands, get, table, table.name.GetIdentifierName(), scan_table_index);
+	auto predicate = BuildRLSPredicate(input.context, state, commands, get, table, table.name.GetIdentifierName(),
+	                                   scan_table_index);
 
 	auto filter = make_uniq<LogicalFilter>(std::move(predicate));
 	filter->children.emplace_back(std::move(plan));

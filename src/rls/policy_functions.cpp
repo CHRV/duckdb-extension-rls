@@ -219,7 +219,8 @@ static void DropPolicyFunc(ClientContext &context, TableFunctionInput &data, Dat
 
 //! CREATE POLICY: (name, table, using, with_check, permissive, command)
 static unique_ptr<FunctionData> CreatePolicyStatementBind(ClientContext &context, TableFunctionBindInput &input,
-                                                          vector<LogicalType> &return_types, vector<Identifier> &names) {
+                                                          vector<LogicalType> &return_types,
+                                                          vector<Identifier> &names) {
 	auto result = make_uniq<RLSCreatePolicyBindData>();
 	result->policy.name = input.inputs[0].ToString();
 	result->key = ResolveRLSTableKey(context, input.inputs[1].ToString());

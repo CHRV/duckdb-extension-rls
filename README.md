@@ -368,6 +368,7 @@ connection's included: every other query keeps running, and `DETACH` is the way 
 | `attach_identity.test` | An alias reused for a different database, and a database renamed with `ALTER DATABASE ... SET ALIAS TO` |
 | `attach_rename_pending.test` | Policy changes not yet committed when their database is renamed, from the same connection or another |
 | `policy_log_damage.test` | A view or an unreadable table where the log goes, kept inside that database |
+| `triggers.test` | Trigger bodies reading or writing protected tables, and the pre-update image an `OLD TABLE` trigger reads |
 
 The filter is keyed off the bound catalog entry rather than the scan function name, so index scans
 and scans into attached databases are covered as well.
@@ -539,10 +540,10 @@ subquery are refused when the policy is declared - as they are in PostgreSQL.
 
 ```sh
 make test        # the sqllogictest suite
-make test_cpp    # the C++ tests: test_bypass, test_race, test_first_query and test_policy_race
+make test_cpp    # the C++ tests: test_bypass, test_race, test_first_query, test_policy_race, test_log_planting
 ```
 
-The four C++ tests build against the release library and run as standalone programs, rather than
+The five C++ tests build against the release library and run as standalone programs, rather than
 as cases in the unittest binary, because the extension CI-tools build passes
 `ENABLE_UNITTEST_CPP_TESTS=FALSE`.
 
@@ -570,3 +571,8 @@ declare one of the same name before the first commits, and covers that the secon
 rather than quietly overwriting the first at commit time, that retrying after the commit gets the
 honest "already exists" error, that a `ROLLBACK` frees the next caller as readily as a `COMMIT`,
 and that a transaction changing no policy never takes the flag at all.
+
+`test_log_planting` writes into a policy log from a DuckDB opened without the extension
+(`load_extensions = false`), standing in for another build or plain DuckDB: the extension refuses
+those writes itself. It covers that a row this build does not understand still counts when the next
+sequence number is handed out, so a policy declared afterwards is not numbered before it.

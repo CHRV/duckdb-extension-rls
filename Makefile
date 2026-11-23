@@ -12,8 +12,8 @@ CPP_TEST_FLAGS = -std=c++17 -O1 -I duckdb/src/include -I src/include \
 	build/release/extension/rls/librls_extension.a \
 	-L build/release/src -lduckdb -Wl,-rpath,$(PROJ_DIR)build/release/src
 
-.PHONY: test_cpp test_bypass test_race test_first_query test_policy_race
-test_cpp: test_bypass test_race test_first_query test_policy_race
+.PHONY: test_cpp test_bypass test_race test_first_query test_policy_race test_log_planting
+test_cpp: test_bypass test_race test_first_query test_policy_race test_log_planting
 
 test_bypass:
 	$(CXX) -o build/release/test_bypass test/cpp/bypass_hook_test.cpp $(CPP_TEST_FLAGS)
@@ -30,3 +30,7 @@ test_first_query:
 test_policy_race:
 	$(CXX) -o build/release/test_policy_race test/cpp/policy_race_test.cpp $(CPP_TEST_FLAGS)
 	./build/release/test_policy_race
+
+test_log_planting:
+	$(CXX) -o build/release/test_log_planting test/cpp/log_planting_test.cpp $(CPP_TEST_FLAGS)
+	./build/release/test_log_planting

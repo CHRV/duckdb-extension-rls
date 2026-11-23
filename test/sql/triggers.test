@@ -1,0 +1,76 @@
+# name: test/sql/triggers.test
+# description: Trigger bodies are filtered and checked like any other statement
+# group: [rls]
+
+require rls
+
+statement ok
+CREATE TABLE t (id INTEGER, owner VARCHAR, note VARCHAR);
+
+statement ok
+INSERT INTO t VALUES (1, 'alice', 'a'), (2, 'bob', 'b');
+
+statement ok
+CALL enable_rls('t');
+
+statement ok
+CALL create_policy('own', 't', 'owner = ''alice''', with_check := 'owner = ''alice''');
+
+# An OLD TABLE trigger makes the update carry the pre-update image after its SET values. The check
+# adds the unassigned columns in front of that image, which must still read back as the old row.
+statement ok
+CREATE TABLE audit (id INTEGER, owner VARCHAR, note VARCHAR);
+
+statement ok
+CREATE TRIGGER keep_old AFTER UPDATE ON t REFERENCING OLD TABLE AS o FOR EACH STATEMENT
+INSERT INTO audit SELECT * FROM o;
+
+statement ok
+UPDATE t SET note = 'z';
+
+query III
+SELECT * FROM audit;
+----
+1	alice	a
+
+statement ok
+DROP TRIGGER keep_old ON t;
+
+# A trigger body reading a protected table sees what the statement's connection sees.
+statement ok
+CREATE TABLE src (id INTEGER);
+
+statement ok
+CREATE TABLE seen (n BIGINT);
+
+statement ok
+CREATE TRIGGER count_t AFTER INSERT ON src FOR EACH STATEMENT INSERT INTO seen SELECT count(*) FROM t;
+
+statement ok
+INSERT INTO src VALUES (1);
+
+query I
+SELECT n FROM seen;
+----
+1
+
+statement ok
+DROP TRIGGER count_t ON src;
+
+# A trigger body writing into a protected table is held to the WITH CHECK.
+statement ok
+CREATE TRIGGER write_t AFTER INSERT ON src FOR EACH ROW INSERT INTO t VALUES (NEW.id + 10, 'bob', 'x');
+
+statement error
+INSERT INTO src VALUES (2);
+----
+new row violates row-level security policy for table "t"
+
+statement ok
+SET rls_bypass = true;
+
+query III
+SELECT * FROM t ORDER BY id;
+----
+1	alice	z
+2	bob	b

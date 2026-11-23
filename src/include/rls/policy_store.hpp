@@ -152,9 +152,8 @@ public:
 	bool TryGetUnreadableLog(const string &catalog, string &reason);
 	bool HasUnreadableLog() const;
 	bool IsLogUnreadable(idx_t oid);
-	//! Reserves `count` consecutive sequence numbers for operations about to be appended to that
-	//! database's log, and returns the first of them.
-	int64_t ReserveLogSequence(idx_t oid, idx_t count);
+	//! Reserves the next sequence number for an operation about to be appended to that database's log.
+	int64_t ReserveLogSequence(idx_t oid);
 
 	//! Reconciles `tables`, which is keyed by alias, against which database that alias currently
 	//! names. An alias can move in either direction since the last time this was asked: the database

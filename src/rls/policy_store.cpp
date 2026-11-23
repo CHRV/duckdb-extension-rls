@@ -221,12 +221,9 @@ bool RLSPolicyStore::TryGetUnreadableLog(const string &catalog, string &reason) 
 	return true;
 }
 
-int64_t RLSPolicyStore::ReserveLogSequence(idx_t oid, idx_t count) {
+int64_t RLSPolicyStore::ReserveLogSequence(idx_t oid) {
 	lock_guard<mutex> guard(store_lock);
-	auto &next = loaded_catalogs[oid];
-	auto first = next;
-	next += NumericCast<int64_t>(count);
-	return first;
+	return loaded_catalogs[oid]++;
 }
 
 vector<pair<RLSTableKey, RLSTableState>> RLSPolicyStore::ExtractCatalog(const string &catalog) {

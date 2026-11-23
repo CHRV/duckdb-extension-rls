@@ -246,6 +246,10 @@ static vector<RLSOperation> ReadLog(ClientContext &context, Catalog &catalog, Ta
 	TableScanState scan_state;
 	storage.InitializeScan(context, transaction, scan_state, column_ids);
 
+	// Every row counts towards the next sequence number, including the ones skipped below: a row from
+	// a later version is still in the log, and a number it holds handed out again would make the
+	// replay order of the two rows depend on the sort rather than on when they were written.
+	int64_t last_seq = -1;
 	DataChunk chunk;
 	chunk.Initialize(Allocator::Get(context), expected_types);
 	while (true) {
@@ -255,6 +259,8 @@ static vector<RLSOperation> ReadLog(ClientContext &context, Catalog &catalog, Ta
 			break;
 		}
 		for (idx_t row = 0; row < chunk.size(); row++) {
+			auto seq = chunk.GetValue(LOG_SEQ, row).GetValue<int64_t>();
+			last_seq = MaxValue(last_seq, seq);
 			RLSOperationType type;
 			if (!OperationFromString(chunk.GetValue(LOG_OPERATION, row).ToString(), type)) {
 				continue;
@@ -276,7 +282,7 @@ static vector<RLSOperation> ReadLog(ClientContext &context, Catalog &catalog, Ta
 			op.policy.command = RLSCommandFromString(chunk.GetValue(LOG_COMMAND, row).ToString());
 			op.policy.has_subquery = BoolOrFalse(chunk.GetValue(LOG_HAS_SUBQUERY, row));
 			op.policy.check_has_subquery = BoolOrFalse(chunk.GetValue(LOG_CHECK_HAS_SUBQUERY, row));
-			result.emplace_back(chunk.GetValue(LOG_SEQ, row).GetValue<int64_t>(), std::move(op));
+			result.emplace_back(seq, std::move(op));
 		}
 	}
 
@@ -287,7 +293,7 @@ static vector<RLSOperation> ReadLog(ClientContext &context, Catalog &catalog, Ta
 	                 [](const pair<int64_t, RLSOperation> &lhs, const pair<int64_t, RLSOperation> &rhs) {
 		                 return lhs.first < rhs.first;
 	                 });
-	next_seq = result.empty() ? 0 : MaxValue<int64_t>(0, result.back().first + 1);
+	next_seq = last_seq + 1;
 	vector<RLSOperation> operations;
 	operations.reserve(result.size());
 	for (auto &entry : result) {
@@ -399,7 +405,7 @@ static void AppendOperation(ClientContext &context, Catalog &catalog, const RLSO
 	auto &store = RLSPolicyStore::Get(context);
 	store.MarkPolicyLogReachable();
 	auto &duck_table = table_entry.Cast<DuckTableEntry>();
-	auto seq = store.ReserveLogSequence(catalog.GetOid(), 1);
+	auto seq = store.ReserveLogSequence(catalog.GetOid());
 
 	DataChunk chunk;
 	chunk.Initialize(Allocator::Get(context), LogColumnTypes());

@@ -321,7 +321,8 @@ ParserExtensionParseResult ParseCreatePolicy(StatementScanner &scanner) {
 	if (!scanner.AtEnd()) {
 		return ParserExtensionParseResult("Unexpected trailing input in CREATE POLICY: " + scanner.Remaining());
 	}
-	return ParserExtensionParseResult(unique_ptr_cast<RLSStatementParseData, ParserExtensionParseData>(std::move(data)));
+	return ParserExtensionParseResult(
+	    unique_ptr_cast<RLSStatementParseData, ParserExtensionParseData>(std::move(data)));
 }
 
 //===--------------------------------------------------------------------===//
