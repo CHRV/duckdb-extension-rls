@@ -24,8 +24,8 @@ namespace duckdb {
 //! joins the subquery introduced, and handed back to the write operator unchanged in order and
 //! width. `new_row` holds one expression per logical table column, or null where the statement
 //! provides no value for it.
-void GuardWriteSourceWithCheckSubplan(PlannerExtensionInput &input, LogicalOperator &write,
-                                      TableCatalogEntry &table, const RLSTableState &state, RLSCommand command,
+void GuardWriteSourceWithCheckSubplan(PlannerExtensionInput &input, LogicalOperator &write, TableCatalogEntry &table,
+                                      const RLSTableState &state, RLSCommand command,
                                       const vector<unique_ptr<Expression>> &new_row);
 
 //! Whether any check that applies to this command contains a subquery, and therefore has to go

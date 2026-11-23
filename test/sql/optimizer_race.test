@@ -1,6 +1,6 @@
 # name: test/sql/optimizer_race.test
 # description: Extension optimizers flipped off and on from another connection change no query's rows
-# group: [rls]
+# group: [sql]
 
 require rls
 

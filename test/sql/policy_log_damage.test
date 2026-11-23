@@ -1,6 +1,6 @@
 # name: test/sql/policy_log_damage.test
 # description: Nothing is created where the policy log goes from SQL, optimizer or not
-# group: [rls]
+# group: [sql]
 
 require rls
 

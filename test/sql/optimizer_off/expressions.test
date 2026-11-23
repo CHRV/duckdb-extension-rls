@@ -1,6 +1,6 @@
 # name: test/sql/optimizer_off/expressions.test
 # description: expressions.test with the optimizer switched off for every connection
-# group: [rls]
+# group: [optimizer_off]
 
 statement ok
 SET GLOBAL enable_optimizer = false;

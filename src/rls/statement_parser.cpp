@@ -21,7 +21,6 @@ namespace {
 // Scanner
 //===--------------------------------------------------------------------===//
 
-
 //! Just enough scanning to recognise the statement forms above. Expressions are not parsed here:
 //! their source text is handed to the policy store, which binds them against the table.
 //! Scans the token stream DuckDB's PEG parser hands an extension when its own grammar has given
@@ -189,9 +188,9 @@ private:
 		if (token.type != TokenType::KEYWORD) {
 			return false;
 		}
-		static const char *const OPERAND_KEYWORDS[] = {"in",  "not", "and", "or",   "exists", "all",
-		                                               "any", "some", "between", "values", "is",  "like",
-		                                               "when", "then", "else", "select", "returning"};
+		static const char *const OPERAND_KEYWORDS[] = {"in",   "not",  "and",     "or",     "exists",   "all",
+		                                               "any",  "some", "between", "values", "is",       "like",
+		                                               "when", "then", "else",    "select", "returning"};
 		for (auto keyword : OPERAND_KEYWORDS) {
 			if (StringUtil::CIEquals(token.text, keyword)) {
 				return true;
@@ -328,7 +327,6 @@ ParserExtensionParseResult ParseCreatePolicy(StatementScanner &scanner) {
 //===--------------------------------------------------------------------===//
 // ALTER TABLE ... ROW LEVEL SECURITY
 //===--------------------------------------------------------------------===//
-
 
 //===--------------------------------------------------------------------===//
 // Entry points

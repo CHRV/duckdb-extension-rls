@@ -1,6 +1,6 @@
 # name: test/sql/transactions.test
 # description: Policy changes follow the surrounding transaction
-# group: [rls]
+# group: [sql]
 
 require rls
 

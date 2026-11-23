@@ -45,8 +45,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	// under FALLBACK that error is dropped and DuckDB's own syntax error takes its place. Set here
 	// rather than left to the embedder, because the statement syntax would otherwise be
 	// half-present and fail confusingly.
-	Settings::Set<AllowParserOverrideExtensionSetting>(loader.GetDatabaseInstance(), SetScope::GLOBAL,
-	                                                   Value("STRICT"));
+	Settings::Set<AllowParserOverrideExtensionSetting>(loader.GetDatabaseInstance(), SetScope::GLOBAL, Value("STRICT"));
 	ExtensionCallback::Register(config, make_shared_ptr<RLSConnectionCallback>());
 	// The callback above only reaches a connection opened from here on. A client has to already hold
 	// an open connection to have issued LOAD rls in the first place, and an embedding application may

@@ -53,8 +53,8 @@ enum LogColumn : idx_t {
 };
 
 static const char *const LOG_COLUMN_NAMES[LOG_COLUMN_COUNT] = {
-    "seq",        "operation", "schema_name", "table_name",   "policy_name",        "using_expression",
-    "with_check", "permissive", "command",    "has_subquery", "check_has_subquery"};
+    "seq",        "operation",  "schema_name", "table_name",   "policy_name",       "using_expression",
+    "with_check", "permissive", "command",     "has_subquery", "check_has_subquery"};
 
 static vector<LogicalType> LogColumnTypes() {
 	return {LogicalType::BIGINT,  LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,

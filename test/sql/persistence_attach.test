@@ -1,6 +1,6 @@
 # name: test/sql/persistence_attach.test
 # description: Which databases carry their policies, and which only hold them for the session
-# group: [rls]
+# group: [sql]
 
 require rls
 

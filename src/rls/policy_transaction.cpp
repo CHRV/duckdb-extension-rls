@@ -11,7 +11,6 @@
 #include "rls/bypass.hpp"
 #include "rls/policy_persistence.hpp"
 
-
 namespace duckdb {
 
 RLSTransactionState &RLSTransactionState::Get(ClientContext &context) {

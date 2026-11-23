@@ -95,8 +95,8 @@ void ReplaceScanWithPolicySubplan(PlannerExtensionInput &input, unique_ptr<Logic
 
 	auto bindings = bound.plan->GetColumnBindings();
 	if (bindings.size() < output_size || bound.types.size() < output_size) {
-		throw InternalException("RLS policy sub-plan produced %llu columns, expected %llu",
-		                        (uint64_t)bindings.size(), (uint64_t)output_size);
+		throw InternalException("RLS policy sub-plan produced %llu columns, expected %llu", (uint64_t)bindings.size(),
+		                        (uint64_t)output_size);
 	}
 
 	vector<unique_ptr<Expression>> projection_list;

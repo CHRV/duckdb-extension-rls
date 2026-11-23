@@ -1,6 +1,6 @@
 # name: test/sql/prepared.test
 # description: A prepared statement is enforced once, by the planner that plans its body
-# group: [rls]
+# group: [sql]
 
 require rls
 

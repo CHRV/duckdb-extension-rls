@@ -1,6 +1,6 @@
 # name: test/sql/dml.test
 # description: UPDATE and DELETE only touch visible rows
-# group: [rls]
+# group: [sql]
 
 require rls
 

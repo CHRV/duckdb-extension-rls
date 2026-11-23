@@ -43,14 +43,14 @@ T CombineRLSPolicies(const RLSTableState &state, RLSCommand command, PREDICATE_F
 		}
 		T predicate = predicate_for(policy);
 		if (policy.permissive) {
-			permissive = has_permissive ? combine(std::move(permissive), std::move(predicate),
-			                                      ExpressionType::CONJUNCTION_OR)
-			                            : std::move(predicate);
+			permissive = has_permissive
+			                 ? combine(std::move(permissive), std::move(predicate), ExpressionType::CONJUNCTION_OR)
+			                 : std::move(predicate);
 			has_permissive = true;
 		} else {
-			restrictive = has_restrictive ? combine(std::move(restrictive), std::move(predicate),
-			                                        ExpressionType::CONJUNCTION_AND)
-			                              : std::move(predicate);
+			restrictive = has_restrictive
+			                  ? combine(std::move(restrictive), std::move(predicate), ExpressionType::CONJUNCTION_AND)
+			                  : std::move(predicate);
 			has_restrictive = true;
 		}
 	}
@@ -68,8 +68,7 @@ T CombineRLSPolicies(const RLSTableState &state, RLSCommand command, PREDICATE_F
 template <class PREDICATE_FOR>
 unique_ptr<Expression> CombineRLSExpressions(const RLSTableState &state, RLSCommand command,
                                              PREDICATE_FOR predicate_for) {
-	return CombineRLSPolicies<unique_ptr<Expression>>(state, command, predicate_for, RLSCombineWith,
-	                                                  RLSDenyExpression);
+	return CombineRLSPolicies<unique_ptr<Expression>>(state, command, predicate_for, RLSCombineWith, RLSDenyExpression);
 }
 
 //! CombineRLSPolicies for the callers rendering SQL text.

@@ -1,6 +1,6 @@
 # name: test/sql/write_check.test
 # description: New rows are rejected when the table's policies would not allow them
-# group: [rls]
+# group: [sql]
 
 require rls
 

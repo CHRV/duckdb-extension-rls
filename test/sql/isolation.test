@@ -1,6 +1,6 @@
 # name: test/sql/isolation.test
 # description: Policies are scoped to one table in one database and are unreachable from SQL
-# group: [rls]
+# group: [sql]
 
 require rls
 

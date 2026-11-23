@@ -1,6 +1,6 @@
 # name: test/sql/deny_by_default.test
 # description: Every failure mode has to deny rows rather than expose them
-# group: [rls]
+# group: [sql]
 
 require rls
 

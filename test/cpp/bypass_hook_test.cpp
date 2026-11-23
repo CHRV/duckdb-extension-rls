@@ -35,8 +35,8 @@ static bool ServiceAccountsOrSettingBypass(ClientContext &context) {
 }
 
 static void MarkServiceAccount(Connection &connection) {
-	auto state = connection.context->registered_state->GetOrCreate<ServiceAccountState>(
-	    ServiceAccountState::REGISTERED_NAME);
+	auto state =
+	    connection.context->registered_state->GetOrCreate<ServiceAccountState>(ServiceAccountState::REGISTERED_NAME);
 	state->is_service_account = true;
 }
 
@@ -87,7 +87,7 @@ int main() {
 		auto refused = alice.Query("SET rls_bypass = true");
 		Check("SET rls_bypass = true is refused rather than ignored", refused->HasError());
 		Check("and says why", refused->HasError() &&
-		                         refused->GetError().find("installed by the embedding application") != string::npos);
+		                          refused->GetError().find("installed by the embedding application") != string::npos);
 		Check("so it cannot be used to bypass", VisibleRows(alice) == 1);
 	}
 
@@ -120,8 +120,8 @@ int main() {
 		MarkServiceAccount(service);
 		Check("and unfiltered once it does", VisibleRows(service) == 2);
 		Check("with no WITH CHECK either", !service.Query("INSERT INTO t VALUES (3, 'carol')")->HasError());
-		Check("unoptimized as well", !service.Query("PRAGMA disable_optimizer")->HasError() &&
-		                                 VisibleRows(service) == 3);
+		Check("unoptimized as well",
+		      !service.Query("PRAGMA disable_optimizer")->HasError() && VisibleRows(service) == 3);
 		service.Query("PRAGMA enable_optimizer");
 		service.Query("DELETE FROM t WHERE id = 3");
 	}

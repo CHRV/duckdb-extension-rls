@@ -1,6 +1,6 @@
 # name: test/sql/syntax.test
 # description: CREATE POLICY and ALTER TABLE ... ROW LEVEL SECURITY statement syntax
-# group: [rls]
+# group: [sql]
 
 require rls
 

@@ -1,6 +1,6 @@
 # name: test/sql/expressions.test
 # description: What a policy expression may contain
-# group: [rls]
+# group: [sql]
 
 require rls
 

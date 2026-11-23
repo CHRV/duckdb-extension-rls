@@ -1,6 +1,6 @@
 # name: test/sql/bypass.test
 # description: The rls_bypass setting, which is the whole of the extension's authority surface
-# group: [rls]
+# group: [sql]
 
 require rls
 

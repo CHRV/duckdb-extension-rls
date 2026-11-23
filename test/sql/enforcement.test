@@ -1,6 +1,6 @@
 # name: test/sql/enforcement.test
 # description: Enforcement cannot be sidestepped by the shape of a statement or by session settings
-# group: [rls]
+# group: [sql]
 
 require rls
 

@@ -64,8 +64,8 @@ static void RewireOntoScan(Expression &expr, TableIndex scan_table_index, const 
 		col_ref.BindingMutable().table_index = scan_table_index;
 		col_ref.BindingMutable().column_index = ProjectionIndex(mapping[col_ref.BindingMutable().column_index]);
 	}
-	ExpressionIterator::EnumerateChildren(
-	    expr, [&](Expression &child) { RewireOntoScan(child, scan_table_index, mapping); });
+	ExpressionIterator::EnumerateChildren(expr,
+	                                      [&](Expression &child) { RewireOntoScan(child, scan_table_index, mapping); });
 }
 
 //===--------------------------------------------------------------------===//
@@ -79,17 +79,15 @@ static void RewireOntoScan(Expression &expr, TableIndex scan_table_index, const 
 static unique_ptr<Expression> BuildCommandPredicate(ClientContext &context, const RLSTableState &state,
                                                     RLSCommand command, LogicalGet &get, TableCatalogEntry &table,
                                                     const string &table_alias, TableIndex scan_table_index) {
-	return CombineRLSExpressions(
-	    state, command,
-	    [&](const RLSPolicy &policy) -> unique_ptr<Expression> {
-		    // Deliberately not guarded by try/catch: a policy that no longer binds - because a
-		    // column was renamed or dropped, say - has to fail the query rather than silently stop
-		    // filtering.
-		    auto bound = BindRLSExpression(context, policy.using_expr, table_alias, table.GetColumns());
-		    auto mapping = EnsureColumnsProjected(get, bound.referenced_columns);
-		    RewireOntoScan(*bound.expression, scan_table_index, mapping);
-		    return std::move(bound.expression);
-	    });
+	return CombineRLSExpressions(state, command, [&](const RLSPolicy &policy) -> unique_ptr<Expression> {
+		// Deliberately not guarded by try/catch: a policy that no longer binds - because a
+		// column was renamed or dropped, say - has to fail the query rather than silently stop
+		// filtering.
+		auto bound = BindRLSExpression(context, policy.using_expr, table_alias, table.GetColumns());
+		auto mapping = EnsureColumnsProjected(get, bound.referenced_columns);
+		RewireOntoScan(*bound.expression, scan_table_index, mapping);
+		return std::move(bound.expression);
+	});
 }
 
 //! A scan can be governed by more than one command's policies at once: the rows an UPDATE or
@@ -124,8 +122,8 @@ static void WrapGetWithRLSFilter(PlannerExtensionInput &input, unique_ptr<Logica
 	auto scan_table_index = input.binder.GenerateTableIndex();
 	get.table_index = scan_table_index;
 
-	auto predicate = BuildRLSPredicate(input.context, state, commands, get, table, table.name.GetIdentifierName(),
-	                                   scan_table_index);
+	auto predicate =
+	    BuildRLSPredicate(input.context, state, commands, get, table, table.name.GetIdentifierName(), scan_table_index);
 
 	auto filter = make_uniq<LogicalFilter>(std::move(predicate));
 	filter->children.emplace_back(std::move(plan));

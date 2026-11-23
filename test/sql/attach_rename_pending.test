@@ -1,6 +1,6 @@
 # name: test/sql/attach_rename_pending.test
 # description: Policy changes not yet committed follow a database that is renamed before they land
-# group: [rls]
+# group: [sql]
 
 require rls
 

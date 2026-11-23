@@ -68,8 +68,8 @@ int main() {
 		// be no state here to find.
 		already_open.context->registered_state->Remove(RLSTransactionState::REGISTERED_NAME);
 		RLSTransactionState::Get(*already_open.context);
-		auto state = already_open.context->registered_state->Get<RLSTransactionState>(
-		    RLSTransactionState::REGISTERED_NAME);
+		auto state =
+		    already_open.context->registered_state->Get<RLSTransactionState>(RLSTransactionState::REGISTERED_NAME);
 		Check("the connection has RLS state after the loop runs on it", state != nullptr);
 	}
 

@@ -1,6 +1,6 @@
 # name: test/sql/optimizer_off/write_visibility.test
 # description: write_visibility.test with the optimizer switched off for every connection
-# group: [rls]
+# group: [optimizer_off]
 
 statement ok
 SET GLOBAL enable_optimizer = false;

@@ -1,6 +1,6 @@
 # name: test/sql/policy_management.test
 # description: Policy lifecycle, introspection and error handling
-# group: [rls]
+# group: [sql]
 
 require rls
 

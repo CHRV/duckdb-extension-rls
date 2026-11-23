@@ -1,6 +1,6 @@
 # name: test/sql/queries.test
 # description: The filter must survive projections, aggregates, joins, subqueries, views and CTEs
-# group: [rls]
+# group: [sql]
 
 require rls
 

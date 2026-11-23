@@ -1,6 +1,6 @@
 # name: test/sql/attach_identity.test
 # description: An attached alias is not the identity of a database - reusing or renaming one
-# group: [rls]
+# group: [sql]
 
 require rls
 

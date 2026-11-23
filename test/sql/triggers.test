@@ -1,6 +1,6 @@
 # name: test/sql/triggers.test
 # description: Trigger bodies are filtered and checked like any other statement
-# group: [rls]
+# group: [sql]
 
 require rls
 

@@ -1,6 +1,6 @@
 # name: test/sql/policy_combination.test
 # description: Permissive policies OR together, restrictive policies AND on top, per command
-# group: [rls]
+# group: [sql]
 
 require rls
 

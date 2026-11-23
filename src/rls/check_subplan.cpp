@@ -33,8 +33,7 @@ bool CheckNeedsSubplan(const RLSTableState &state, RLSCommand command) {
 //! policy applies to the command. A policy with no WITH CHECK falls back to its USING expression,
 //! as in PostgreSQL, so that a policy cannot write rows it would then hide.
 static string RenderCheckPredicate(const RLSTableState &state, RLSCommand command) {
-	return CombineRLSSQL(state, command,
-	                     [&](const RLSPolicy &policy) { return "(" + policy.CheckExpression() + ")"; });
+	return CombineRLSSQL(state, command, [&](const RLSPolicy &policy) { return "(" + policy.CheckExpression() + ")"; });
 }
 
 //! The slot holding the scan of the table the check was bound against, so it can be swapped out.
@@ -53,8 +52,7 @@ static optional_ptr<unique_ptr<LogicalOperator>> FindScanSlot(unique_ptr<Logical
 }
 
 //! Points whatever the write reads from its old source at the columns republished for it.
-static void RemapToRepublished(Expression &expr, const vector<ColumnBinding> &source_bindings,
-                               TableIndex republished) {
+static void RemapToRepublished(Expression &expr, const vector<ColumnBinding> &source_bindings, TableIndex republished) {
 	if (expr.GetExpressionType() == ExpressionType::BOUND_COLUMN_REF) {
 		auto &binding = expr.Cast<BoundColumnRefExpression>().BindingMutable();
 		for (idx_t i = 0; i < source_bindings.size(); i++) {
@@ -69,8 +67,8 @@ static void RemapToRepublished(Expression &expr, const vector<ColumnBinding> &so
 	    expr, [&](Expression &child) { RemapToRepublished(child, source_bindings, republished); });
 }
 
-void GuardWriteSourceWithCheckSubplan(PlannerExtensionInput &input, LogicalOperator &write,
-                                      TableCatalogEntry &table, const RLSTableState &state, RLSCommand command,
+void GuardWriteSourceWithCheckSubplan(PlannerExtensionInput &input, LogicalOperator &write, TableCatalogEntry &table,
+                                      const RLSTableState &state, RLSCommand command,
                                       const vector<unique_ptr<Expression>> &new_row) {
 	auto sql = "SELECT (" + RenderCheckPredicate(state, command) + ") FROM " + RLSQualifiedTableName(table);
 
@@ -153,8 +151,7 @@ void GuardWriteSourceWithCheckSubplan(PlannerExtensionInput &input, LogicalOpera
 		                        (uint64_t)(source_bindings.size() + 1));
 	}
 
-	unique_ptr<Expression> check_value =
-	    make_uniq<BoundColumnRefExpression>(checked->types[0], checked_bindings[0]);
+	unique_ptr<Expression> check_value = make_uniq<BoundColumnRefExpression>(checked->types[0], checked_bindings[0]);
 	if (check_value->GetReturnType().id() != LogicalTypeId::BOOLEAN) {
 		check_value = BoundCastExpression::AddCastToType(input.context, std::move(check_value), LogicalType::BOOLEAN);
 	}

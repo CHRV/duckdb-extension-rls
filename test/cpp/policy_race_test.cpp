@@ -86,8 +86,7 @@ int main() {
 	{
 		Connection e(db), f(db);
 		e.Query("BEGIN");
-		Check("E only reads, inside its own open transaction",
-		      !e.Query("SELECT count(*) FROM t")->HasError());
+		Check("E only reads, inside its own open transaction", !e.Query("SELECT count(*) FROM t")->HasError());
 
 		f.Query("BEGIN");
 		Check("F can still push a policy change: E was never a contender for the lock",

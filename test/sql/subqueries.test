@@ -1,6 +1,6 @@
 # name: test/sql/subqueries.test
 # description: Subqueries in a policy's USING expression
-# group: [rls]
+# group: [sql]
 
 require rls
 

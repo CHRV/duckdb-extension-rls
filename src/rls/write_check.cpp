@@ -209,18 +209,16 @@ static void RewireOntoNewRow(unique_ptr<Expression> &expr, const vector<idx_t> &
 static unique_ptr<Expression> BuildCheckPredicate(ClientContext &context, const RLSTableState &state,
                                                   RLSCommand command, TableCatalogEntry &table,
                                                   const NewRowLayout &layout) {
-	return CombineRLSExpressions(
-	    state, command,
-	    [&](const RLSPolicy &policy) -> unique_ptr<Expression> {
-		    // PostgreSQL falls back to the USING expression when a policy declares no WITH CHECK,
-		    // so that a policy cannot be used to write rows it would then hide. A subquery in
-		    // either one never reaches here - CheckNeedsSubplan routes the whole predicate to the
-		    // binder instead.
-		    auto &expression = policy.CheckExpression();
-		    auto bound = BindRLSExpression(context, expression, table.name.GetIdentifierName(), table.GetColumns());
-		    RewireOntoNewRow(bound.expression, bound.referenced_columns, layout, table, policy.name);
-		    return std::move(bound.expression);
-	    });
+	return CombineRLSExpressions(state, command, [&](const RLSPolicy &policy) -> unique_ptr<Expression> {
+		// PostgreSQL falls back to the USING expression when a policy declares no WITH CHECK,
+		// so that a policy cannot be used to write rows it would then hide. A subquery in
+		// either one never reaches here - CheckNeedsSubplan routes the whole predicate to the
+		// binder instead.
+		auto &expression = policy.CheckExpression();
+		auto bound = BindRLSExpression(context, expression, table.name.GetIdentifierName(), table.GetColumns());
+		RewireOntoNewRow(bound.expression, bound.referenced_columns, layout, table, policy.name);
+		return std::move(bound.expression);
+	});
 }
 
 //! For an UPDATE, the rows that reach the write have already passed the read filter, which was
@@ -317,8 +315,7 @@ void ApplyRLSWriteChecks(PlannerExtensionInput &input, unique_ptr<LogicalOperato
 
 		RLSTableState state;
 		if (!plan->children.empty() &&
-		    RLSTransactionState::Get(input.context)
-		        .TryGetEnabledState(input.context, RLSTableKeyFor(table), state)) {
+		    RLSTransactionState::Get(input.context).TryGetEnabledState(input.context, RLSTableKeyFor(table), state)) {
 			// The ON CONFLICT branch updates the conflicting row inside the insert operator, against
 			// the table itself: there is no scan to filter, so the row it overwrites need not have
 			// been visible, and the new row it forms is not the tuple the check was built for. The

@@ -1,6 +1,6 @@
 # name: test/sql/persistence.test
 # description: Policies are written down, and are in force again when the database is reopened
-# group: [rls]
+# group: [sql]
 
 load {TEST_DIR}/rls_persistence.db
 

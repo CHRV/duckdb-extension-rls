@@ -1,6 +1,6 @@
 # name: test/sql/basic.test
 # description: Extension loads and applies a simple SELECT policy
-# group: [rls]
+# group: [sql]
 
 require rls
 

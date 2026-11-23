@@ -1,6 +1,6 @@
 # name: test/sql/policy_context.test
 # description: A policy reading session state the application supplies
-# group: [rls]
+# group: [sql]
 
 require rls
 

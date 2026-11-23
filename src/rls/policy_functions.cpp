@@ -21,7 +21,6 @@
 
 namespace duckdb {
 
-
 //===--------------------------------------------------------------------===//
 // Shared helpers
 //===--------------------------------------------------------------------===//
@@ -353,8 +352,8 @@ static unique_ptr<GlobalTableFunctionState> RLSTablesInit(ClientContext &context
 
 static unique_ptr<FunctionData> RLSPoliciesBind(ClientContext &, TableFunctionBindInput &,
                                                 vector<LogicalType> &return_types, vector<Identifier> &names) {
-	names = {"database_name", "schema_name",  "table_name", "policy_name",
-	         "permissive",    "command", "using_expression", "with_check_expression"};
+	names = {"database_name", "schema_name", "table_name",       "policy_name",
+	         "permissive",    "command",     "using_expression", "with_check_expression"};
 	return_types = {LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR,
 	                LogicalType::BOOLEAN, LogicalType::VARCHAR, LogicalType::VARCHAR, LogicalType::VARCHAR};
 	return nullptr;
@@ -365,9 +364,9 @@ static unique_ptr<GlobalTableFunctionState> RLSPoliciesInit(ClientContext &conte
 	for (auto &listed : ListAttached(context)) {
 		auto &key = listed.second.first;
 		for (auto &policy : listed.second.second.policies) {
-			state->rows.push_back({Value(listed.first), Value(key.schema), Value(key.table),
-			                       Value(policy.name), Value::BOOLEAN(policy.permissive),
-			                       Value(RLSCommandToString(policy.command)), Value(policy.using_expr),
+			state->rows.push_back({Value(listed.first), Value(key.schema), Value(key.table), Value(policy.name),
+			                       Value::BOOLEAN(policy.permissive), Value(RLSCommandToString(policy.command)),
+			                       Value(policy.using_expr),
 			                       policy.check_expr.empty() ? Value(LogicalType::VARCHAR) : Value(policy.check_expr)});
 		}
 	}
@@ -499,7 +498,6 @@ void RegisterRLSFunctions(ExtensionLoader &loader) {
 	// that a plan carrying one can be serialized and read back, which resolves the function through
 	// the catalog.
 	loader.RegisterFunction(GetRLSCheckGuardFunction());
-
 }
 
 } // namespace duckdb

@@ -1,6 +1,6 @@
 # name: test/sql/write_visibility.test
 # description: A row the SELECT policies hide cannot be updated, deleted or returned
-# group: [rls]
+# group: [sql]
 
 require rls
 
