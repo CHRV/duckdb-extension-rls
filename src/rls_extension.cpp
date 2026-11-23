@@ -10,15 +10,15 @@
 #include "duckdb/planner/extension_callback.hpp"
 #include "rls/policy_functions.hpp"
 #include "rls/policy_transaction.hpp"
-#include "rls/rls_optimizer.hpp"
+#include "rls/rls_planner.hpp"
 #include "rls/statement_parser.hpp"
 
 namespace duckdb {
 
-//! The transaction state carries the guard that refuses a query running with enforcement switched
-//! off, and a ClientContextState only gets its hooks called once it is registered. Registering it
-//! when the connection opens rather than when RLS is first touched is what makes the guard cover a
-//! session's very first statement.
+//! The transaction state replays policy logs and checks that every plan went through enforcement,
+//! and a ClientContextState only gets its hooks called once it is registered. Registering it when
+//! the connection opens rather than when RLS is first touched is what makes that cover a session's
+//! very first statement.
 class RLSConnectionCallback : public ExtensionCallback {
 public:
 	void OnConnectionOpened(ClientContext &context) override {
@@ -35,7 +35,7 @@ static void LoadInternal(ExtensionLoader &loader) {
 	RegisterRLSFunctions(loader);
 
 	auto &config = DBConfig::GetConfig(loader.GetDatabaseInstance());
-	OptimizerExtension::Register(config, RLSOptimizerExtension());
+	PlannerExtension::Register(config, RLSPlannerExtension());
 	ParserExtension::Register(config, RLSParserExtension());
 	// ALTER TABLE ... ROW LEVEL SECURITY only reaches the extension through the parser override,
 	// and overrides are off unless a database opts in. The override looks at every query and

@@ -15,7 +15,7 @@
 #include "rls/policy_predicate.hpp"
 #include "rls/policy_store.hpp"
 #include "rls/policy_transaction.hpp"
-#include "rls/rls_optimizer.hpp"
+#include "rls/rls_planner.hpp"
 
 namespace duckdb {
 
@@ -306,7 +306,7 @@ static void GuardWriteSource(ClientContext &context, LogicalOperator &write, Tab
 	write.children[0] = std::move(filter);
 }
 
-void ApplyRLSWriteChecks(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+void ApplyRLSWriteChecks(PlannerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
 	if (!plan) {
 		return;
 	}
@@ -342,7 +342,7 @@ void ApplyRLSWriteChecks(OptimizerExtensionInput &input, unique_ptr<LogicalOpera
 					}
 				}
 				auto &child = *plan->children[0];
-				// Operator types are not resolved this early in optimization, and the layout needs
+				// Operator types are not resolved right after binding, and the layout needs
 				// the child's output types to build column references against it.
 				child.ResolveOperatorTypes();
 				auto layout = is_insert ? LayoutForInsert(plan->Cast<LogicalInsert>(), child)

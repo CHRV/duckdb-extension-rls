@@ -170,35 +170,27 @@ SELECT id, title FROM plain ORDER BY id;
 1	a
 2	c
 
-# Enforcement is an optimizer pass, so turning the optimizer off would turn it off. That is
-# refused, and the setting is put back so the session stays usable.
+# Enforcement runs right after binding, before the optimizer, so turning the optimizer off - all of
+# it, or just the extension optimizers - changes nothing about which rows come back.
 statement ok
 PRAGMA disable_optimizer;
-
-statement error
-SELECT count(*) FROM keyed;
-----
-row-level security
 
 query I
 SELECT count(*) FROM keyed;
 ----
 1
+
+statement ok
+PRAGMA enable_optimizer;
 
 statement ok
 SET disabled_optimizers = 'extension';
 
-statement error
-SELECT count(*) FROM keyed;
-----
-row-level security
-
 query I
 SELECT count(*) FROM keyed;
 ----
 1
 
-# Disabling an unrelated optimizer is nobody's business but the user's.
 statement ok
 SET disabled_optimizers = 'filter_pushdown';
 
@@ -210,16 +202,15 @@ SELECT count(*) FROM keyed;
 statement ok
 SET disabled_optimizers = '';
 
-
-# The guard has to cover a session's very first statement, so the state that carries it is
+# The same holds for a session's very first statement: the state that replays and checks is
 # registered when the connection opens rather than when the session first touches a policy.
 statement ok con1
 PRAGMA disable_optimizer;
 
-statement error con1
+query I con1
 SELECT count(*) FROM keyed;
 ----
-row-level security
+0
 
 statement ok con1
 SET VARIABLE app_user = 'alice';
@@ -228,6 +219,9 @@ query I con1
 SELECT count(*) FROM keyed;
 ----
 1
+
+statement ok con1
+PRAGMA enable_optimizer;
 
 # A statement prepared before RLS was enabled must not keep its unfiltered plan.
 statement ok

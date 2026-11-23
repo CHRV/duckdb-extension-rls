@@ -1,7 +1,7 @@
 #pragma once
 
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
-#include "duckdb/optimizer/optimizer_extension.hpp"
+#include "duckdb/planner/planner_extension.hpp"
 #include "duckdb/planner/logical_operator.hpp"
 #include "rls/policy_store.hpp"
 
@@ -10,8 +10,8 @@ namespace duckdb {
 //! Guards the source of a write with a check predicate that contains a subquery.
 //!
 //! A subquery cannot be injected as an expression - the binder is what turns one into a join, and
-//! it has finished long before an optimizer extension runs - so the predicate is handed back to the
-//! binder as
+//! by the time this pass runs it has finished with the statement - so the predicate is handed back to
+//! the binder as
 //!
 //!     SELECT (<the check predicate>) FROM <table>
 //!
@@ -24,7 +24,7 @@ namespace duckdb {
 //! joins the subquery introduced, and handed back to the write operator unchanged in order and
 //! width. `new_row` holds one expression per logical table column, or null where the statement
 //! provides no value for it.
-void GuardWriteSourceWithCheckSubplan(OptimizerExtensionInput &input, LogicalOperator &write,
+void GuardWriteSourceWithCheckSubplan(PlannerExtensionInput &input, LogicalOperator &write,
                                       TableCatalogEntry &table, const RLSTableState &state, RLSCommand command,
                                       const vector<unique_ptr<Expression>> &new_row);
 

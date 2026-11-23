@@ -1,0 +1,19 @@
+# name: test/sql/optimizer_off/dml.test
+# description: dml.test with the optimizer switched off for every connection
+# group: [rls]
+
+statement ok
+SET GLOBAL enable_optimizer = false;
+
+include test/sql/dml.test
+
+# The included file ran unoptimized throughout, on every connection it opened.
+query I
+SELECT current_setting('enable_optimizer');
+----
+false
+
+query I optimizer_off_check
+SELECT current_setting('enable_optimizer');
+----
+false

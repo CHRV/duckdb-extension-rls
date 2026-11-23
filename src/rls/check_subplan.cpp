@@ -1,7 +1,6 @@
 #include "rls/check_subplan.hpp"
 
 #include "duckdb/common/exception.hpp"
-#include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
@@ -11,7 +10,6 @@
 #include "duckdb/planner/operator/logical_get.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_update.hpp"
-#include "duckdb/planner/subquery/flatten_dependent_join.hpp"
 #include "rls/policy_functions.hpp"
 #include "rls/policy_predicate.hpp"
 #include "rls/policy_subplan.hpp"
@@ -71,7 +69,7 @@ static void RemapToRepublished(Expression &expr, const vector<ColumnBinding> &so
 	    expr, [&](Expression &child) { RemapToRepublished(child, source_bindings, republished); });
 }
 
-void GuardWriteSourceWithCheckSubplan(OptimizerExtensionInput &input, LogicalOperator &write,
+void GuardWriteSourceWithCheckSubplan(PlannerExtensionInput &input, LogicalOperator &write,
                                       TableCatalogEntry &table, const RLSTableState &state, RLSCommand command,
                                       const vector<unique_ptr<Expression>> &new_row) {
 	auto sql = "SELECT (" + RenderCheckPredicate(state, command) + ") FROM " + RLSQualifiedTableName(table);
@@ -82,11 +80,11 @@ void GuardWriteSourceWithCheckSubplan(OptimizerExtensionInput &input, LogicalOpe
 		throw InternalException("RLS check sub-plan did not produce a single statement");
 	}
 
-	// Bound in isolation from the statement being optimized, for the same reasons the read path
+	// Bound in isolation from the statement being planned, for the same reasons the read path
 	// does it: the policy may not correlate to the caller's tables, and table indices still have to
 	// come from the outer query's counter so they cannot collide.
-	auto binder = Binder::CreateBinder(input.context, &input.optimizer.binder, BinderType::VIEW_BINDER);
-	auto &properties = input.optimizer.binder.GetStatementProperties();
+	auto binder = Binder::CreateBinder(input.context, &input.binder, BinderType::VIEW_BINDER);
+	auto &properties = input.binder.GetStatementProperties();
 	auto original_return_type = properties.return_type;
 	auto bound = binder->Bind(*parser.statements[0]);
 	properties.return_type = original_return_type;
@@ -144,10 +142,9 @@ void GuardWriteSourceWithCheckSubplan(OptimizerExtensionInput &input, LogicalOpe
 	}
 	bound.plan->ResolveOperatorTypes();
 
-	// The binder leaves correlated subqueries as dependent joins for the planner to flatten, and
-	// the planner has already run. Flatten them here, exactly as Planner::CreatePlan does - and
-	// only now, with the row being written already standing in for the table.
-	auto checked = FlattenDependentJoins::DecorrelateIndependent(*binder, std::move(bound.plan));
+	// Correlated subqueries are left as dependent joins: Planner::CreatePlan flattens the whole plan
+	// right after this pass, with the row being written already standing in for the table.
+	auto checked = std::move(bound.plan);
 	checked->ResolveOperatorTypes();
 	auto checked_bindings = checked->GetColumnBindings();
 	if (checked_bindings.size() < source_bindings.size() + 1 || checked->types.size() < source_bindings.size() + 1) {
@@ -167,7 +164,7 @@ void GuardWriteSourceWithCheckSubplan(OptimizerExtensionInput &input, LogicalOpe
 	filter->EstimateCardinality(input.context);
 
 	// Hand the write back exactly the columns it had, in the same order and width.
-	auto republished_index = input.optimizer.binder.GenerateTableIndex();
+	auto republished_index = input.binder.GenerateTableIndex();
 	vector<unique_ptr<Expression>> republished_list;
 	for (idx_t i = 0; i < source_bindings.size(); i++) {
 		republished_list.push_back(make_uniq<BoundColumnRefExpression>(source_types[i], checked_bindings[1 + i]));

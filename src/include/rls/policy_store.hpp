@@ -199,7 +199,7 @@ public:
 	//! Whether this instance has ever seen a policy log for the database it is scoped to. A database
 	//! with a reachable log has something for enforcement to protect even when no table is currently
 	//! enabled: the log itself, which every connection - bypassing or not - is refused unfiltered
-	//! access to, so a query that would run with the optimizer switched off has to be refused too.
+	//! access to, so a plan the enforcement pass never saw has to be refused too.
 	bool HasReachablePolicyLog() const;
 
 private:
@@ -253,8 +253,8 @@ private:
 	//! transaction that created a log rolls back. Clearing it on rollback would need to distinguish
 	//! "this instance's only sighting of a log was undone" from "some other transaction also saw one
 	//! and committed", which is not information this flag keeps; erring towards "there is a log to
-	//! protect" is the fail-closed direction, and the only cost of being wrong is that a query cannot
-	//! run unoptimized on a database that, it turns out, never kept one after all.
+	//! protect" is the fail-closed direction, and the only cost of being wrong is that OnFinalizePrepare
+	//! keeps checking plans on a database that, it turns out, never kept one after all.
 	atomic<bool> policy_log_reachable {false};
 };
 
@@ -280,8 +280,8 @@ struct BoundRLSExpression {
 //! Parses and binds a policy expression against the given table's columns. Throws on any failure,
 //! which is what keeps a malformed policy from silently disabling row filtering.
 //!
-//! A bound subquery cannot be executed where the optimizer injects it - the binder flattens
-//! subqueries and has already finished by then - so `allow_subqueries` decides whether one is
+//! A bound subquery cannot be injected into a plan the binder has finished with - the binder is what
+//! plans subqueries into joins - so `allow_subqueries` decides whether one is
 //! reported on the result for the caller to handle, or refused outright. The read path handles it
 //! by replacing the scan with a sub-plan; every other caller refuses.
 BoundRLSExpression BindRLSExpression(ClientContext &context, const string &expression, const string &table_alias,

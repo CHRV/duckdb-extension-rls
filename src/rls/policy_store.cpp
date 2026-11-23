@@ -359,7 +359,7 @@ RLSTableKey RLSTableKeyFor(const TableCatalogEntry &entry) {
 static RLSTableKey ResolveFromQualifiedName(ClientContext &context, QualifiedName name) {
 	// Route through the catalog so that the search path, the default database and the actual
 	// casing are all resolved the same way a plain SELECT would resolve them. This both rejects
-	// tables that do not exist and produces a key that the optimizer can match exactly.
+	// tables that do not exist and produces a key that the enforcement pass can match exactly.
 	auto entry = Catalog::GetEntry<TableCatalogEntry>(context, std::move(name), OnEntryNotFound::THROW_EXCEPTION);
 	return RLSTableKeyFor(*entry);
 }

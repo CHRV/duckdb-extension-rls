@@ -1,137 +1,29 @@
 # name: test/sql/policy_log_damage.test
-# description: Whatever sits where the policy log goes, the damage stays inside that database
+# description: Nothing is created where the policy log goes from SQL, optimizer or not
 # group: [rls]
 
 require rls
 
 statement ok
-ATTACH '{TEST_DIR}/log_damage_view.db' AS v;
+ATTACH '{TEST_DIR}/log_damage_guard.db' AS v;
 
 statement ok
 CREATE TABLE v.main.t (id INTEGER, owner VARCHAR);
 
-statement ok
-INSERT INTO v.main.t VALUES (1, 'alice'), (2, 'bob');
-
-statement ok
-ATTACH '{TEST_DIR}/log_damage_table.db' AS w;
-
-statement ok
-CREATE TABLE w.main.t (id INTEGER);
-
-statement ok
-INSERT INTO w.main.t VALUES (1);
-
-# The guards on the log's schema live in the optimizer, which can be switched off on an instance
-# with nothing yet to protect. That is the route that still reaches the schema, so it is the one
-# this test uses to put something there.
+# The guards run right after binding, so switching the optimizer off - on an instance with nothing
+# yet to protect, too - does not open a way into the log's schema. What another build or plain DuckDB
+# can leave there is covered by test_log_planting instead.
 statement ok
 PRAGMA disable_optimizer;
 
-statement ok
+statement error
 CREATE SCHEMA v.__rls;
-
-statement ok
-CREATE VIEW v.__rls.policy_log AS SELECT 1 AS x;
-
-statement ok
-CREATE SCHEMA w.__rls;
-
-statement ok
-CREATE TABLE w.__rls.policy_log (x INTEGER);
+----
+where row-level security keeps the policies
 
 statement ok
 PRAGMA enable_optimizer;
 
-statement ok
-DETACH v;
-
-statement ok
-DETACH w;
-
-statement ok
-ATTACH '{TEST_DIR}/log_damage_view.db' AS v;
-
-statement ok
-ATTACH '{TEST_DIR}/log_damage_table.db' AS w;
-
-# Neither one takes the instance down: a query that touches neither database runs.
-query I
-SELECT 42;
-----
-42
-
-# A view under the log's name is not a log - there cannot have been a log table alongside it - so the
-# database reads as one with no policies. Declaring one is refused until the view is gone, rather
-# than failing on the way to disk.
-query I
-SELECT count(*) FROM v.main.t;
-----
-2
-
-statement error
-CALL enable_rls('v.main.t');
-----
-is a view, not the row-level security policy log
-
-statement ok
-DROP VIEW v.__rls.policy_log;
-
-statement ok
-CALL enable_rls('v.main.t');
-
-statement ok
-CALL create_policy('own', 'v.main.t', 'owner = ''alice''');
-
-statement ok
-DETACH v;
-
-statement ok
-ATTACH '{TEST_DIR}/log_damage_view.db' AS v;
-
-query I
-SELECT count(*) FROM v.main.t;
-----
-1
-
-# A table this build cannot read is refused, not ignored - but only for the tables of that database,
-# and for a connection that may bypass too, since nobody can say what the log would have granted.
-statement error
-SELECT count(*) FROM w.main.t;
-----
-this build cannot read it
-
-statement error
-CALL enable_rls('w.main.t');
-----
-this build cannot read it
-
-statement ok
-SET rls_bypass = true;
-
-statement error
-SELECT count(*) FROM w.main.t;
-----
-this build cannot read it
-
-statement ok
-SET rls_bypass = false;
-
-query I
-SELECT count(*) FROM v.main.t;
-----
-1
-
-# And it can be detached, which is the way out.
-statement ok
-DETACH w;
-
-query I
-SELECT 42;
-----
-42
-
-# With the optimizer on, nothing is created in the log's schema from SQL at all.
 statement error
 CREATE SCHEMA __rls;
 ----
@@ -141,6 +33,37 @@ statement error
 CREATE SCHEMA v.__rls;
 ----
 where row-level security keeps the policies
+
+# EXPLAIN ANALYZE runs the statement it explains.
+statement error
+EXPLAIN ANALYZE CREATE SCHEMA v.__rls;
+----
+where row-level security keeps the policies
+
+# Once the schema exists, nothing goes in it either, optimizer off or on.
+statement ok
+CALL enable_rls('v.main.t');
+
+statement ok
+PRAGMA disable_optimizer;
+
+statement error
+CREATE VIEW v.__rls.policy_log2 AS SELECT 1 AS x;
+----
+where row-level security keeps the policies
+
+statement error
+CREATE TABLE v.__rls.other (x INTEGER);
+----
+where row-level security keeps the policies
+
+statement error
+DROP TABLE v.__rls.policy_log;
+----
+where row-level security keeps the policies
+
+statement ok
+PRAGMA enable_optimizer;
 
 statement error
 CREATE VIEW v.__rls.policy_log AS SELECT 1 AS x;
@@ -166,3 +89,11 @@ statement error
 CREATE INDEX i ON v.__rls.policy_log (seq);
 ----
 where row-level security keeps the policies
+
+statement error
+EXPLAIN ANALYZE DROP TABLE v.__rls.policy_log;
+----
+where row-level security keeps the policies
+
+statement ok
+DETACH v;

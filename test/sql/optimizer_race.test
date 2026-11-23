@@ -1,0 +1,39 @@
+# name: test/sql/optimizer_race.test
+# description: Extension optimizers flipped off and on from another connection change no query's rows
+# group: [rls]
+
+require rls
+
+statement ok
+CREATE TABLE t AS SELECT i AS id, CASE WHEN i % 2 = 0 THEN 'alice' ELSE 'bob' END AS owner FROM range(20000) s(i);
+
+statement ok
+CALL enable_rls('t');
+
+# A constant policy: each thread of the loop below runs on a connection of its own.
+statement ok
+CALL create_policy('p', 't', 'owner = ''alice''');
+
+# Thread 0 flips the database-wide setting while the others read. Enforcement runs before the
+# optimizer, so every read is filtered, whichever value it was planned under.
+concurrentloop threadid 0 4
+
+loop i 0 300
+
+onlyif threadid=0
+statement ok
+SET GLOBAL disabled_optimizers = 'extension';
+
+onlyif threadid=0
+statement ok
+SET GLOBAL disabled_optimizers = '';
+
+skipif threadid=0
+query I
+SELECT count(*) FROM t;
+----
+10000
+
+endloop
+
+endloop

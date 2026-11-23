@@ -150,9 +150,8 @@ SELECT count(*) FROM t;
 # AnyTableProtected has to count a pending DISABLE_TABLE the same way it already counts a pending
 # ENABLE_TABLE, rather than falling back to the committed counter whenever anything at all is
 # pending. `t` is the only table this file ever enables RLS on, so disabling it here - even
-# uncommitted - leaves this transaction with nothing left to protect, and a query with the
-# optimizer switched off must be allowed rather than refused for enforcing something that, from
-# this transaction's own point of view, is no longer enabled.
+# uncommitted - leaves this transaction with nothing left to protect, and its reads see every row
+# of `t`, with the optimizer switched off as much as with it on.
 statement ok
 BEGIN;
 

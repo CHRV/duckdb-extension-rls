@@ -11,7 +11,7 @@ include_directories(src/include)
 
 set(EXTENSION_SOURCES
     src/rls_extension.cpp
-    src/rls/rls_optimizer.cpp
+    src/rls/rls_planner.cpp
     src/rls/policy_functions.cpp
     src/rls/bypass.cpp
     src/rls/policy_store.cpp

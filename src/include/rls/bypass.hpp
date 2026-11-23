@@ -45,7 +45,7 @@ void RLSSetBypassCheck(DatabaseInstance &db, rls_bypass_check_t check);
 //! RLSBypassFromSetting could otherwise read back as "no check installed".
 bool RLSBypassCheckIsDefault(ClientContext &context);
 
-//! Asks the question. The only caller that matters is the optimizer pass.
+//! Asks the question. The only caller that matters is the enforcement pass.
 bool RLSMayBypass(ClientContext &context);
 
 //! Clears this connection's own rls_bypass value, if it ever set one. Called from QueryBegin when

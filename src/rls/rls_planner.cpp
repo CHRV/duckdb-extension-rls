@@ -1,11 +1,12 @@
-#include "rls/rls_optimizer.hpp"
+#include "rls/rls_planner.hpp"
 
 #include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
-#include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
+#include "duckdb/planner/expression/bound_subquery_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator.hpp"
+#include "duckdb/planner/logical_operator_visitor.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_delete.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
@@ -114,13 +115,13 @@ static unique_ptr<Expression> BuildRLSPredicate(ClientContext &context, const RL
 //! Wraps the scan in FILTER -> PROJECTION. The scan gets a fresh table index so the extra columns
 //! pulled in for the predicate cannot collide with anything, and the projection republishes the
 //! original table index and output width so that RLS stays invisible to the rest of the plan.
-static void WrapGetWithRLSFilter(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan, LogicalGet &get,
+static void WrapGetWithRLSFilter(PlannerExtensionInput &input, unique_ptr<LogicalOperator> &plan, LogicalGet &get,
                                  const RLSTableState &state, const vector<RLSCommand> &commands,
                                  TableCatalogEntry &table) {
 	auto original_table_index = get.table_index;
 	idx_t original_output_size = get.GetColumnIds().size();
 
-	auto scan_table_index = input.optimizer.binder.GenerateTableIndex();
+	auto scan_table_index = input.binder.GenerateTableIndex();
 	get.table_index = scan_table_index;
 
 	auto predicate = BuildRLSPredicate(input.context, state, commands, get, table, table.name.GetIdentifierName(),
@@ -194,7 +195,7 @@ bool ScanFeedsWrite(const LogicalGet &get) {
 //!
 //! One deliberate difference: PostgreSQL adds the SELECT policies only when the statement actually
 //! reads, which it decides from the presence of a WHERE clause or a RETURNING list. That is not
-//! legible from the plan an optimizer extension is handed, so they are always added. An
+//! legible from the bound plan this pass is handed, so they are always added. An
 //! `UPDATE t SET c = 1` with no WHERE therefore reaches only the rows the SELECT policies admit,
 //! where PostgreSQL would reach every row the UPDATE policies admit. The difference is in the
 //! restrictive direction, which is the one this extension errs in everywhere else.
@@ -207,18 +208,30 @@ static vector<RLSCommand> CommandsForScan(const RLSPlanState &rls_state, const R
 }
 
 //! LogicalOperatorType reserves [100, 124] for data modification; this build knows INSERT, DELETE,
-//! UPDATE and MERGE INTO in that range. An operator that lands there in some later DuckDB writes
-//! rows through a path with no WITH CHECK behind it, and would otherwise fall into the generic
+//! UPDATE, MERGE INTO and TRIGGER in that range. An operator that lands there in some later DuckDB
+//! writes rows through a path with no WITH CHECK behind it, and would otherwise fall into the generic
 //! descent below: read filters applied to its scans, nothing at all applied to what it writes.
 //! Failing the query is the only safe default, and it converts a silent hole into an error the
 //! first time such a statement is run.
+//!
+//! A TRIGGER writes nothing itself: its children are the statement that fired it and the trigger
+//! body, both ordinary plans the descent reaches. The planner turns it into a dependent join right
+//! after this pass.
 static bool IsUnhandledWriteOperator(LogicalOperatorType type) {
 	auto value = static_cast<uint8_t>(type);
 	if (value < 100 || value > 124) {
 		return false;
 	}
-	return type != LogicalOperatorType::LOGICAL_INSERT && type != LogicalOperatorType::LOGICAL_DELETE &&
-	       type != LogicalOperatorType::LOGICAL_UPDATE && type != LogicalOperatorType::LOGICAL_MERGE_INTO;
+	switch (type) {
+	case LogicalOperatorType::LOGICAL_INSERT:
+	case LogicalOperatorType::LOGICAL_DELETE:
+	case LogicalOperatorType::LOGICAL_UPDATE:
+	case LogicalOperatorType::LOGICAL_MERGE_INTO:
+	case LogicalOperatorType::LOGICAL_TRIGGER:
+		return false;
+	default:
+		return true;
+	}
 }
 
 //! A merge decides per source row whether to insert, update or delete, and carries out all three
@@ -227,7 +240,7 @@ static bool IsUnhandledWriteOperator(LogicalOperatorType type) {
 //! The parser also plans INSERT ... ON CONFLICT DO UPDATE as one of these. Neither can be
 //! enforced, so neither is allowed to run against a protected table - but a merge into a table
 //! with no policies is an ordinary statement, and its reads are filtered like any other.
-static void RefuseMergeIntoProtectedTable(OptimizerExtensionInput &input, RLSTransactionState &transaction,
+static void RefuseMergeIntoProtectedTable(PlannerExtensionInput &input, RLSTransactionState &transaction,
                                           LogicalMergeInto &merge) {
 	RLSTableState state;
 	if (!transaction.TryGetEnabledState(input.context, RLSTableKeyFor(merge.table), state)) {
@@ -267,9 +280,9 @@ static optional_ptr<const Identifier> CreatedInSchema(LogicalOperator &plan) {
 //! gets there: a table this build cannot read, which refuses every table of that database from the
 //! next open, or another kind of entry under the log's name, which stops policies being written down.
 //! Nothing in the schema is the user's, so nothing is created in it from SQL; the extension creates
-//! its own through the catalog, not by planning a statement, so this never stands in its way. This
-//! is a second line: the optimizer can be switched off on a database with nothing yet to protect,
-//! which is why reading the log tolerates what it finds there too.
+//! its own through the catalog, not by planning a statement, so this never stands in its way. Another
+//! build, or DuckDB without the extension, can still write there, which is why reading the log
+//! tolerates what it finds.
 static void RefuseCreatingInThePolicyLogSchema(LogicalOperator &plan) {
 	auto schema = CreatedInSchema(plan);
 	if (!schema || !RLSIsPolicyLogSchema(schema->GetIdentifierName())) {
@@ -322,11 +335,30 @@ static void RefuseAlteringThePolicyLog(LogicalAlter &alter) {
 	    RLS_LOG_SCHEMA);
 }
 
-static void ApplyRLSToQueryPlan(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan,
+static void ApplyRLSToQueryPlan(PlannerExtensionInput &input, unique_ptr<LogicalOperator> &plan,
+                                RLSPlanState &rls_state);
+
+//! The binder plans most subqueries into joins, but leaves some as expressions - in a join condition,
+//! for one - until after this pass. Each carries a plan of its own that the descent through children
+//! never reaches. None of them is the scan feeding a write, whatever table it reads.
+static void ApplyRLSToSubqueries(PlannerExtensionInput &input, LogicalOperator &op, RLSPlanState &rls_state) {
+	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expression) {
+		ExpressionIterator::VisitExpressionMutable<BoundSubqueryExpression>(
+		    *expression, [&](BoundSubqueryExpression &subquery, unique_ptr<Expression> &) {
+			    auto saved_has_target = rls_state.has_write_target;
+			    rls_state.has_write_target = false;
+			    ApplyRLSToQueryPlan(input, subquery.SubqueryMutable().plan, rls_state);
+			    rls_state.has_write_target = saved_has_target;
+		    });
+	});
+}
+
+static void ApplyRLSToQueryPlan(PlannerExtensionInput &input, unique_ptr<LogicalOperator> &plan,
                                 RLSPlanState &rls_state) {
 	if (!plan) {
 		return;
 	}
+	ApplyRLSToSubqueries(input, *plan, rls_state);
 
 	auto &transaction_state = rls_state.transaction;
 	// Refusing an operator like this is a promise that every other write is checked, which is not a
@@ -419,57 +451,58 @@ static bool IsMaintenancePlan(const LogicalOperator &plan) {
 	}
 }
 
-static void RLSOptimizerEntryPoint(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+//! EXPLAIN ANALYZE runs the statement it explains, so the refusals below look through it.
+static LogicalOperator &ExplainedStatement(LogicalOperator &plan) {
+	if (plan.type == LogicalOperatorType::LOGICAL_EXPLAIN && !plan.children.empty()) {
+		return ExplainedStatement(*plan.children[0]);
+	}
+	return plan;
+}
+
+//! Runs on every statement right after it is bound, through Planner::CreatePlan, so before the
+//! optimizer and whatever the optimizer settings say.
+static void RLSPostBindEntryPoint(PlannerExtensionInput &input, BoundStatement &statement) {
 	auto &transaction_state = RLSTransactionState::Get(input.context);
 	// Belt and braces alongside registering state on every connection open at load time: a connection
-	// that reached the optimizer with no RLS state yet registered would otherwise never have had
-	// QueryBegin called on it at all, and would run its first statement against an empty in-memory
-	// store no matter what the policy log on disk says. EnsureQueryBegun makes up for a missed
-	// QueryBegin here, which is late - the plan behind `plan` was already built without whatever
-	// QueryBegin's optimizer-setting refusal would have caught - but the alternative is not catching
-	// it anywhere at all, and the loop at load time is what keeps this from being the common case.
+	// that reached planning with no RLS state yet registered would otherwise never have had QueryBegin
+	// called on it at all, and would plan its first statement against an empty in-memory store no
+	// matter what the policy log on disk says.
 	//
-	// This has to run before MarkEnforcementRan, not after: QueryBegin resets enforcement_ran to
-	// false, so calling it afterwards would undo the mark and make OnFinalizePrepare refuse a query
-	// whose enforcement pass plainly did run - we are inside that pass right now. QueryBegin's own
-	// refusal for a query that would run unenforced cannot fire from here either, for the same
-	// reason: being inside the optimizer is proof the optimizer is running.
+	// Before MarkEnforcementRan, not after: QueryBegin resets the mark, so calling it afterwards would
+	// make OnFinalizePrepare refuse a query whose enforcement plainly did run.
 	transaction_state.EnsureQueryBegun(input.context);
 	// Ahead of every early return below: what OnFinalizePrepare needs to know is whether this pass
-	// was reached at all, not whether it found anything to do. If extension optimizers are switched
-	// off database-wide after the query began, this line is what never runs.
+	// was reached at all, not whether it found anything to do.
 	transaction_state.MarkEnforcementRan();
 
+	auto &plan = statement.plan;
 	if (!plan) {
 		return;
 	}
 	// Unconditional, and ahead of anywhere bypass is answered further down this pass, because this is
 	// not enforcement: a connection allowed to read and write protected tables unfiltered is still
-	// not allowed to put anything where the extension keeps its own state. A CREATE is the root of
-	// its plan, so there is nothing to descend into.
-	RefuseCreatingInThePolicyLogSchema(*plan);
-	switch (plan->type) {
+	// not allowed to put anything where the extension keeps its own state. A DDL statement is the
+	// root of its plan, so there is nothing to descend into.
+	auto &root = ExplainedStatement(*plan);
+	RefuseCreatingInThePolicyLogSchema(root);
+	switch (root.type) {
 	case LogicalOperatorType::LOGICAL_DROP:
-		RefuseDroppingThePolicyLog(plan->Cast<LogicalDrop>());
+		RefuseDroppingThePolicyLog(root.Cast<LogicalDrop>());
 		break;
 	case LogicalOperatorType::LOGICAL_ALTER:
-		RefuseAlteringThePolicyLog(plan->Cast<LogicalAlter>());
+		RefuseAlteringThePolicyLog(root.Cast<LogicalAlter>());
 		break;
 	default:
 		break;
 	}
-	if (IsMaintenancePlan(*plan)) {
+	if (IsMaintenancePlan(root)) {
 		return;
 	}
-	// The pass runs in full from here on, bypass or not: there is no early return for it any more.
-	// Whether this connection may bypass is answered per table, inside TryGetEnabledState, rather
-	// than by skipping the pass outright - and it is answered there for every table except the log,
-	// which is not what bypass is about and which TryGetEnabledState reports as enabled before it
-	// ever reaches the bypass question. A bypassing connection's plan therefore comes back unchanged
-	// for every ordinary table: ApplyRLSWriteChecks and ApplyRLSToQueryPlan below both call
-	// TryGetEnabledState and get false back for each one, exactly as they would for a table nobody
-	// ever enabled RLS on. There is still no partial state a half-applied bypass could leave behind,
-	// because for such a connection nothing about the plan is rewritten at all.
+	// The pass runs in full from here on, bypass or not. Whether this connection may bypass is
+	// answered per table, inside TryGetEnabledState - for every table except the log, which is not
+	// what bypass is about and which TryGetEnabledState reports as enabled before it ever reaches the
+	// bypass question. A bypassing connection's plan therefore comes back unchanged for every
+	// ordinary table, exactly as for a table nobody ever enabled RLS on.
 	//
 	// No try/catch here on purpose: swallowing an error would turn a broken policy into an
 	// unfiltered table scan.
@@ -480,8 +513,8 @@ static void RLSOptimizerEntryPoint(OptimizerExtensionInput &input, unique_ptr<Lo
 	ApplyRLSToQueryPlan(input, plan, rls_state);
 }
 
-RLSOptimizerExtension::RLSOptimizerExtension() {
-	pre_optimize_function = RLSOptimizerEntryPoint;
+RLSPlannerExtension::RLSPlannerExtension() {
+	post_bind_function = RLSPostBindEntryPoint;
 }
 
 } // namespace duckdb

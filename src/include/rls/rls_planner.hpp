@@ -1,6 +1,6 @@
 #pragma once
 
-#include "duckdb/optimizer/optimizer_extension.hpp"
+#include "duckdb/planner/planner_extension.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
 
 namespace duckdb {
@@ -17,9 +17,10 @@ idx_t EnsureScanProjectsColumn(LogicalGet &get, idx_t column_index);
 //! row id and is a read like any other.
 bool ScanFeedsWrite(const LogicalGet &get);
 
-class RLSOptimizerExtension : public OptimizerExtension {
+//! Applies row-level security to every statement right after it is bound, before the optimizer runs.
+class RLSPlannerExtension : public PlannerExtension {
 public:
-	RLSOptimizerExtension();
+	RLSPlannerExtension();
 };
 
 } // namespace duckdb

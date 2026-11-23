@@ -1,0 +1,19 @@
+# name: test/sql/optimizer_off/deny_by_default.test
+# description: deny_by_default.test with the optimizer switched off for every connection
+# group: [rls]
+
+statement ok
+SET GLOBAL enable_optimizer = false;
+
+include test/sql/deny_by_default.test
+
+# The included file ran unoptimized throughout, on every connection it opened.
+query I
+SELECT current_setting('enable_optimizer');
+----
+false
+
+query I optimizer_off_check
+SELECT current_setting('enable_optimizer');
+----
+false

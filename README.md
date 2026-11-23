@@ -1,8 +1,9 @@
 # Row-Level Security (RLS) Extension for DuckDB
 
 Row-Level Security for DuckDB, modelled on PostgreSQL. Policies are stored inside the extension
-and injected as filters into the query plan by an optimizer extension, so a table protected by RLS
-only ever hands back the rows the current session is allowed to see.
+and injected as filters into the query plan right after it is bound, before the optimizer runs, so a
+table protected by RLS only ever hands back the rows the current session is allowed to see - with
+the optimizer switched off as much as with it on.
 
 ## Building
 
@@ -144,12 +145,6 @@ SET rls_bypass = true;          -- this connection
 SET GLOBAL rls_bypass = true;   -- every connection that has not set its own
 ```
 
-A bypassing connection also runs fine with the optimizer off, as far as the tables it protects go,
-since enforcement was not going to apply to them anyway. That stops being true the moment the
-database keeps a policy log: the log is protected by that same optimizer pass for every connection,
-bypassing or not, so turning the optimizer off is refused regardless of bypass on a database that
-has one.
-
 This is a plain DuckDB setting, so **anything that can send arbitrary SQL can turn enforcement off
 for itself**, and can equally drop the policies with `drop_policy()` or `ALTER TABLE ... DISABLE
 ROW LEVEL SECURITY`. It holds against a client that sends queries the application composed; it does
@@ -175,7 +170,7 @@ void MyExtension::Load(ExtensionLoader &loader) {
 
 Note the shape: an extension doing authorisation **calls** this, it does not implement an interface
 this extension registers. There is nothing to register, no ordering between plugins, and no
-callback running inside a half-optimized plan. `RLSSetBypassCheck` has no SQL spelling, so a client
+callback running inside a half-built plan. `RLSSetBypassCheck` has no SQL spelling, so a client
 that can only send queries can neither install a check nor remove one.
 
 An installed check **replaces** the setting rather than adding to it. Every spelling of
@@ -334,8 +329,9 @@ these do not. This is not an authority boundary and does not pretend to be one: 
 send arbitrary SQL can still drop every policy by name. It is the difference between stopping
 enforcement and stopping it silently.
 
-These guards run in the optimizer, and the optimizer can be switched off on an instance that has
-nothing to protect yet, so reading the log does not rely on them. A view or anything else that is
+These guards run right after binding, whatever the optimizer settings say. Another build, or DuckDB
+without the extension, can still write to the file, so reading the log does not rely on them. A view
+or anything else that is
 not a table under the log's name reads as no log at all - no log table can have been there beside
 it - and declaring a policy on that database is refused until it is dropped. A log table this build
 cannot read is refused rather than ignored, but only for the tables of that database, a bypassing
@@ -361,13 +357,15 @@ connection's included: every other query keeps running, and `DETACH` is the way 
 | `expressions.test` | What a policy expression may contain |
 | `subqueries.test` | Subqueries in USING and in WITH CHECK, including correlated and nested RLS |
 | `enforcement.test` | RETURNING, MERGE INTO / ON CONFLICT, per-scan commands, optimizer settings, PREPARE |
+| `optimizer_race.test` | Extension optimizers flipped off and on from another connection while protected tables are read |
+| `optimizer_off/*.test` | Seventeen of the files above replayed with the optimizer off for every connection |
 | `bypass.test` | `rls_bypass` at session and global scope, and what it does and does not switch off |
 | `write_visibility.test` | A row the `SELECT` policies hide cannot be updated, deleted or returned |
 | `persistence.test` | Policies across a reopening, and what may not be done to the log |
 | `persistence_attach.test` | Which databases carry their policies, and which only hold them for the session |
 | `attach_identity.test` | An alias reused for a different database, and a database renamed with `ALTER DATABASE ... SET ALIAS TO` |
 | `attach_rename_pending.test` | Policy changes not yet committed when their database is renamed, from the same connection or another |
-| `policy_log_damage.test` | A view or an unreadable table where the log goes, kept inside that database |
+| `policy_log_damage.test` | Nothing created in the log's schema from SQL, optimizer or not, `EXPLAIN ANALYZE` included |
 | `triggers.test` | Trigger bodies reading or writing protected tables, and the pre-update image an `OLD TABLE` trigger reads |
 
 The filter is keyed off the bound catalog entry rather than the scan function name, so index scans
@@ -405,24 +403,22 @@ Two shapes cannot be enforced and are refused rather than allowed through:
 - A policy over a **generated column**, refused when the policy is declared. Such a column is
   computed above the scan and stored nowhere, so neither the filter nor the check can reach it.
 
-Because policies are applied while the query is optimized, a session that disabled the optimizer
-would read every protected table unfiltered. `PRAGMA disable_optimizer` and
-`SET disabled_optimizers = 'extension'` are therefore refused while any table is protected: the
-setting is put back and the query fails. Disable RLS on the tables involved if a query really has
-to run unoptimized. Any other optimizer can be disabled freely. A connection that may bypass is
-exempt - it was not going to be enforced against anyway - and can run unoptimized.
+Policies are applied by a `PlannerExtension` post-bind hook, which `Planner::CreatePlan` calls for
+every statement right after binding it, before the optimizer and whatever the optimizer settings
+say. `PRAGMA disable_optimizer` and `SET disabled_optimizers = 'extension'` therefore change nothing
+about which rows come back. The latter is shared by every connection and can be flipped by any of
+them without privilege, which is why it matters that it plays no part: `optimizer_race.test` flips
+it from one connection while three others read a protected table.
 
-Checking that at the start of a query is not enough on its own, and not for one reason only.
-`enable_optimizer` is per connection, but `disabled_optimizers` lives on `DBConfig` and is shared by
-every connection, so another session can switch extension optimizers off in the window between the
-check and this statement being optimized - and that session needs no privilege at all, since the
-setting is plain DuckDB. Separately, whether anything is protected at all is answered at query start
-too, and another connection can commit `enable_rls` and a policy of its own in that same window. The
-check at query start is therefore backed by a second one in `OnFinalizePrepare`, which runs once the
-plan exists, asks both questions again rather than trusting what query start decided, and refuses the
-query if the enforcement pass was never reached. A precondition has a window; an invariant verified
-after the fact does not. `make test_race` holds the optimizer setting down from one connection while
-another reads a protected table, and fails on any query that comes back unfiltered.
+Running before the optimizer also means the plan is in the shape the binder leaves it: correlated
+subqueries are still dependent joins, some subqueries are still expressions holding a plan of their
+own, and triggers are still `LOGICAL_TRIGGER` operators. The pass descends into all three, and leaves
+flattening to the planner, which does it for the whole plan straight after.
+
+`OnFinalizePrepare` still checks, once the plan exists, that the pass was reached, and refuses the
+statement if it was not. Every statement goes through `Planner::CreatePlan`, so this is an invariant
+rather than a race to win, kept so that a later DuckDB planning statements some other way fails
+closed rather than open.
 
 None of the above runs at all unless `RLSTransactionState` is registered on the connection asking -
 `QueryBegin` and `OnFinalizePrepare` are methods on it, and a `ClientContextState` only has its hooks
@@ -455,9 +451,9 @@ CREATE POLICY member_can_read ON docs USING (
 ```
 
 Those are applied differently from plain expressions. A subquery is turned into a join by DuckDB's
-binder, which has finished long before an optimizer extension runs, so an injected expression could
-never be flattened. Instead the scan is replaced with the plan the binder itself produces for
-`SELECT <the scan's columns> FROM <table> WHERE <the policy>`, wrapped in a projection that
+binder, which has finished with the statement by the time this extension sees it, so an injected
+expression would never be planned. Instead the scan is replaced with the plan the binder itself
+produces for `SELECT <the scan's columns> FROM <table> WHERE <the policy>`, wrapped in a projection that
 republishes the scan's original table index. The policy is bound in isolation from the calling
 query - it cannot reach the caller's tables, the same way a view body cannot.
 
@@ -489,9 +485,9 @@ subquery are refused when the policy is declared - as they are in PostgreSQL.
   reaches it - a `DETACH` with nothing attached in its place is never reached again, so its table
   and policies stay recorded under an alias no query can resolve any more. Nothing is mis-filtered
   by this: no table is reachable under that alias to filter wrongly. The only visible effect is that
-  `rls_tables()` goes on listing it, and `HasEnabledTable()` goes on counting it, which can make a
-  query that touches no protected table at all still be refused for running with the optimizer
-  disabled. That is the fail-closed direction, so it is left alone rather than given a `DETACH` hook.
+  `rls_tables()` goes on listing it, and `HasEnabledTable()` goes on counting it, which keeps
+  prepared statements re-planned on every execution. That is the fail-closed direction, so it is
+  left alone rather than given a `DETACH` hook.
 - **No users and no roles.** No `TO role` clause, no role hierarchy, and nothing that identifies a
   connection. `rls_bypass` is the nearest thing to PostgreSQL's `BYPASSRLS`, and there is no
   equivalent of `FORCE ROW LEVEL SECURITY` - both of those rest on object ownership, which DuckDB
@@ -503,10 +499,10 @@ subquery are refused when the policy is declared - as they are in PostgreSQL.
 - **The operation log only grows.** Every policy change appends a row and nothing compacts them, so
   a database that toggles RLS per query grows a log in proportion. Declaring policies once at
   startup, which is the usual shape, writes a handful of rows for the life of the file.
-- **A damaged log fails every query** against its database rather than being ignored, since a log
-  that cannot be read is indistinguishable from one that would have protected something. The
-  statements that could produce one are refused, so this is about a corrupted file rather than
-  about SQL.
+- **A damaged log fails every query on the tables of its database** rather than being ignored, since
+  a log that cannot be read is indistinguishable from one that would have protected something. The
+  statements that could produce one are refused, so this is about a file written by another build or
+  without the extension rather than about SQL; `DETACH` is the way out.
 - **Policies are not catalog objects.** In PostgreSQL a policy is one, with the dependency tracking
   and `pg_dump` support that brings. Here it is a row in a table the extension maintains, which
   survives reopening the database but is not something the catalog knows about.
@@ -518,7 +514,7 @@ subquery are refused when the policy is declared - as they are in PostgreSQL.
   is a difference.
 - **`SELECT` policies are applied to an `UPDATE` or `DELETE` target unconditionally**, where
   PostgreSQL adds them only when the statement has a `WHERE` clause or a `RETURNING` list. That
-  distinction is not legible from the plan an optimizer extension is handed. So an
+  distinction is not legible from the bound plan this extension is handed. So an
   `UPDATE t SET c = 1` with no `WHERE` reaches only the rows the `SELECT` policies admit. Again
   restrictive rather than permissive.
 - **A prepared statement is re-planned on every execution while any table is protected.** Policy
@@ -526,12 +522,10 @@ subquery are refused when the policy is declared - as they are in PostgreSQL.
   statement prepared before a policy existed holds a plan with no filter in it. Asking for the
   rebind is what closes that, at the cost of the plan caching `PREPARE` would otherwise buy. A
   connection that may bypass pays neither the rebind nor the enforcement for the tables it
-  protects. That is narrower than it sounds: on a database that keeps a policy log, no connection
-  may run with the optimizer switched off, bypassing or not, because the log is protected by that
-  same pass regardless of what is or is not enabled on any table.
+  protects.
 - **A data-modifying operator this build does not know is refused, not enforced.** DuckDB reserves
   `LogicalOperatorType` `[100, 124]` for data modification and this build handles `INSERT`,
-  `DELETE`, `UPDATE` and `MERGE INTO`. Anything else landing there in a later DuckDB writes rows
+  `DELETE`, `UPDATE`, `MERGE INTO` and `TRIGGER`. Anything else landing there in a later DuckDB writes rows
   through a path with no `WITH CHECK` behind it, so the query fails rather than running unchecked.
   Nothing in this build reaches that branch; it is a tripwire for the version that adds one, and
   `MERGE INTO` is what it caught when it arrived.
@@ -540,10 +534,10 @@ subquery are refused when the policy is declared - as they are in PostgreSQL.
 
 ```sh
 make test        # the sqllogictest suite
-make test_cpp    # the C++ tests: test_bypass, test_race, test_first_query, test_policy_race, test_log_planting
+make test_cpp    # the C++ tests: test_bypass, test_first_query, test_policy_race, test_log_planting
 ```
 
-The five C++ tests build against the release library and run as standalone programs, rather than
+The four C++ tests build against the release library and run as standalone programs, rather than
 as cases in the unittest binary, because the extension CI-tools build passes
 `ENABLE_UNITTEST_CPP_TESTS=FALSE`.
 
@@ -553,20 +547,13 @@ authorisation would write, one reading per-connection state SQL can neither writ
 covers that it replaces the setting rather than adding to it, that `SET rls_bypass` is refused
 while it is installed, and that `nullptr` puts the default back.
 
-`test_race` needs two connections running at once, which sqllogictest also cannot express. It holds
-`disabled_optimizers` down from one connection while another reads a protected table, and fails if
-any query comes back unfiltered. Both refusals and correctly filtered results are passes; the run
-reports as inconclusive if the attacker never won the race, so a green result cannot come from the
-test failing to exercise anything.
-
 `test_first_query` exists because the seam it reaches has no SQL spelling either: whether
 `RLSTransactionState` is registered on the connection at all. It reopens a database with a policy
 already on disk, then removes the registered state - what an already-open connection looks like at
 the moment the extension is loaded into it, before this build's fix walks the connection list - and
 checks that the very next query is filtered anyway rather than reading the table unprotected.
 
-`test_policy_race` needs two transactions open at once, which is the third thing sqllogictest
-cannot express. It has one connection declare a policy inside a transaction and another try to
+`test_policy_race` holds two transactions open at once and checks a lock between them from C++. It has one connection declare a policy inside a transaction and another try to
 declare one of the same name before the first commits, and covers that the second is refused
 rather than quietly overwriting the first at commit time, that retrying after the commit gets the
 honest "already exists" error, that a `ROLLBACK` frees the next caller as readily as a `COMMIT`,
@@ -575,4 +562,7 @@ and that a transaction changing no policy never takes the flag at all.
 `test_log_planting` writes into a policy log from a DuckDB opened without the extension
 (`load_extensions = false`), standing in for another build or plain DuckDB: the extension refuses
 those writes itself. It covers that a row this build does not understand still counts when the next
-sequence number is handed out, so a policy declared afterwards is not numbered before it.
+sequence number is handed out, so a policy declared afterwards is not numbered before it; that a
+view where the log goes reads as no policies and refuses declaring one until it is dropped; and
+that a log table this build cannot read fences off the tables of its own database only, bypassing
+connections included, with `DETACH` as the way out.

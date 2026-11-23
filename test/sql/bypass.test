@@ -62,7 +62,8 @@ SELECT count(*) FROM docs;
 ----
 1
 
-# A bypassing session may run unoptimized, since enforcement was not going to apply to it anyway.
+# Bypass and the optimizer are independent: unoptimized, a bypassing session still reads every row
+# and one that does not still reads only its own.
 statement ok
 SET rls_bypass = true;
 
@@ -80,20 +81,16 @@ PRAGMA enable_optimizer;
 statement ok
 SET rls_bypass = false;
 
-# Without it, enforcement is the optimizer pass, so the next read of a protected table is refused
-# and the setting is put back.
 statement ok
 PRAGMA disable_optimizer;
-
-statement error
-SELECT count(*) FROM docs;
-----
-row-level security
 
 query I
 SELECT count(*) FROM docs;
 ----
 1
+
+statement ok
+PRAGMA enable_optimizer;
 
 # Global scope, which is the other spelling the setting answers to. con1 was opened before it was
 # set and picks it up all the same, because a session that never set it reads the global value.

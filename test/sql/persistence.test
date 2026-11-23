@@ -226,29 +226,33 @@ CALL create_policy('p', '__rls.policy_log', 'true')
 ----
 takes no policy of its own
 
-# Hole B: disabling row-level security on every table - the only one here is docs - leaves nothing
+# Disabling row-level security on every table - the only one here is docs - leaves nothing
 # protected in the ordinary sense, but the log is still there, and it is enforced for every
-# connection regardless of what is or is not enabled on any table. So running with the optimizer
-# switched off is refused here exactly as it would be with a table protected, rather than reaching
-# the log the moment nothing else is.
+# connection regardless of what is or is not enabled on any table - with the optimizer switched off
+# as much as with it on.
 statement ok
 CALL disable_rls('docs')
 
 statement ok
 PRAGMA disable_optimizer;
 
-statement error
-SELECT count(*) FROM __rls.policy_log;
-----
-row-level security
-
-# RefuseUnenforced puts enable_optimizer back before failing the query, exactly as it does when a
-# table is protected, so this next statement already runs optimized and reads the log as anyone
-# else would.
 query I
 SELECT count(*) FROM __rls.policy_log;
 ----
 0
+
+statement error
+INSERT INTO __rls.policy_log VALUES (99, 'ADD_POLICY', 'main', 'docs', 'planted', 'true', NULL, true, 'ALL', false, false);
+----
+new row violates row-level security policy
+
+statement error
+CREATE TABLE __rls.planted (x INTEGER)
+----
+where row-level security keeps the policies
+
+statement ok
+PRAGMA enable_optimizer;
 
 # Put back what this block disabled, so the rest of the file - and the final restart below - still
 # hold.

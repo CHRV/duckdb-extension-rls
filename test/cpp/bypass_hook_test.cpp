@@ -120,8 +120,8 @@ int main() {
 		MarkServiceAccount(service);
 		Check("and unfiltered once it does", VisibleRows(service) == 2);
 		Check("with no WITH CHECK either", !service.Query("INSERT INTO t VALUES (3, 'carol')")->HasError());
-		Check("and free to run unoptimized", !service.Query("PRAGMA disable_optimizer")->HasError() &&
-		                                         VisibleRows(service) == 3);
+		Check("unoptimized as well", !service.Query("PRAGMA disable_optimizer")->HasError() &&
+		                                 VisibleRows(service) == 3);
 		service.Query("PRAGMA enable_optimizer");
 		service.Query("DELETE FROM t WHERE id = 3");
 	}
@@ -131,11 +131,10 @@ int main() {
 		Connection alice(db);
 		alice.Query("SET VARIABLE app_user = 'alice'");
 		Check("another connection is unaffected", VisibleRows(alice) == 1);
-		// Enforcement is the optimizer pass, so a session that turns the optimizer off is refused
-		// its next read of a protected table, and the setting is put back.
+		// Enforcement runs before the optimizer, so turning it off changes nothing for this session.
 		alice.Query("PRAGMA disable_optimizer");
-		Check("and still cannot run unoptimized", VisibleRows(alice) == -1);
-		Check("with the setting put back for it", VisibleRows(alice) == 1);
+		Check("and still filtered unoptimized", VisibleRows(alice) == 1);
+		alice.Query("PRAGMA enable_optimizer");
 	}
 
 	printf("\n-- putting the default back\n");

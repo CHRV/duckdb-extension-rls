@@ -1,13 +1,11 @@
 #include "rls/policy_subplan.hpp"
 
 #include "duckdb/common/exception.hpp"
-#include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
-#include "duckdb/planner/subquery/flatten_dependent_join.hpp"
 #include "rls/policy_predicate.hpp"
 
 namespace duckdb {
@@ -63,7 +61,7 @@ string RLSQualifiedTableName(TableCatalogEntry &table) {
 	       KeywordHelper::WriteOptionallyQuoted(table.name.GetIdentifierName());
 }
 
-void ReplaceScanWithPolicySubplan(OptimizerExtensionInput &input, unique_ptr<LogicalOperator> &plan, LogicalGet &get,
+void ReplaceScanWithPolicySubplan(PlannerExtensionInput &input, unique_ptr<LogicalOperator> &plan, LogicalGet &get,
                                   const RLSTableState &state, const vector<RLSCommand> &commands,
                                   TableCatalogEntry &table) {
 	auto original_table_index = get.table_index;
@@ -81,20 +79,19 @@ void ReplaceScanWithPolicySubplan(OptimizerExtensionInput &input, unique_ptr<Log
 	// GetRootBinder crosses binder types, so table indices still come from the outer query's
 	// counter and cannot collide; GetActiveBinders stops at a VIEW_BINDER, so the policy cannot
 	// correlate to the tables of the query that triggered it.
-	auto binder = Binder::CreateBinder(input.context, &input.optimizer.binder, BinderType::VIEW_BINDER);
+	auto binder = Binder::CreateBinder(input.context, &input.binder, BinderType::VIEW_BINDER);
 
 	// Binding a statement reports on the root binder, which belongs to the statement being
-	// optimized. Restore what it says it returns so that, say, an UPDATE keeps reporting changed
+	// planned. Restore what it says it returns so that, say, an UPDATE keeps reporting changed
 	// rows rather than a query result.
-	auto &properties = input.optimizer.binder.GetStatementProperties();
+	auto &properties = input.binder.GetStatementProperties();
 	auto original_return_type = properties.return_type;
 
 	auto bound = binder->Bind(*parser.statements[0]);
 	properties.return_type = original_return_type;
 
-	// The binder leaves correlated subqueries as dependent joins for the planner to flatten, and
-	// the planner has already run. Flatten them here, exactly as Planner::CreatePlan does.
-	bound.plan = FlattenDependentJoins::DecorrelateIndependent(*binder, std::move(bound.plan));
+	// Correlated subqueries are left as dependent joins: Planner::CreatePlan flattens the whole plan,
+	// this sub-plan included, right after this pass.
 
 	auto bindings = bound.plan->GetColumnBindings();
 	if (bindings.size() < output_size || bound.types.size() < output_size) {

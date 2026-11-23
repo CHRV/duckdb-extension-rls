@@ -34,34 +34,25 @@ public:
 	//! agrees on one answer for the life of the query.
 	bool MayBypass() const;
 
-	//! Refuses a query that would run with enforcement switched off. Enforcement is an optimizer
-	//! pass, so a session that disabled the optimizer - or just the extension optimizers - would
-	//! read every protected table unfiltered.
+	//! Replays the policy logs of databases this connection has not seen yet, and answers bypass once
+	//! for the query about to run.
 	void QueryBegin(ClientContext &context) override;
 
 	//! Calls QueryBegin if it has not already run for this query. ClientContext only calls QueryBegin
 	//! on state that was registered before the query started, so a connection that reached the
-	//! optimizer pass with no state registered - the connection that ran LOAD rls, or one an
-	//! embedding application already had open - would otherwise skip it entirely: the policy log
-	//! would never be replayed and the up-front refusal would never run. The enforcement pass calls
+	//! enforcement pass with no state registered - the connection that ran LOAD rls, or one an
+	//! embedding application already had open - would otherwise skip it entirely, and the policy log
+	//! would never be replayed. The enforcement pass calls
 	//! this on itself as a second line of defence, belt and braces alongside registering state on
 	//! every already-open connection when the extension loads.
 	void EnsureQueryBegun(ClientContext &context);
 
-	//! Asks the same question again once the plan exists, and this is the check that actually
-	//! holds. QueryBegin reads a precondition, and disabled_optimizers is database-wide: another
-	//! connection can switch extension optimizers off in the window between that check and this
-	//! statement being optimized, and the plan comes back with no filter in it. Nothing about that
-	//! connection has to be privileged - the setting is plain DuckDB - so the window is reachable
-	//! by anyone who can send SQL. Verifying after the fact that the pass ran leaves no window. It
-	//! re-asks whether any table is protected rather than trusting the snapshot QueryBegin took,
-	//! because that snapshot can itself go stale: another connection can commit enable_rls and a
-	//! policy in the window between this query's QueryBegin and its optimizer pass, and the earlier
-	//! answer of "nothing protected" would otherwise stand even though it no longer holds. It also
-	//! checks whether the log is reachable, for the same reason QueryBegin does: a database that
-	//! keeps one has something to enforce even with no table protected, and even for a connection
-	//! that may bypass. Bypass itself is read from the cached answer rather than asked again, since
-	//! it cannot have changed since QueryBegin without also changing which query this is.
+	//! Refuses a plan the enforcement pass never saw. The pass runs from Planner::CreatePlan, which
+	//! every statement goes through, so this is an invariant rather than a race to win: it holds
+	//! whatever a later DuckDB changes about how statements are planned. It asks whether anything is
+	//! protected afresh rather than trusting what QueryBegin saw, since another connection can commit
+	//! enable_rls and a policy in between, and counts a reachable log as something to protect even
+	//! for a connection that may bypass.
 	RebindQueryInfo OnFinalizePrepare(ClientContext &context, PreparedStatementData &prepared_statement,
 	                                  PreparedStatementMode mode) override;
 
@@ -96,18 +87,9 @@ private:
 	void ReleasePolicyChange(ClientContext &context);
 
 	vector<RLSOperation> pending;
-	//! Resets whichever optimizer setting is off and fails the query, naming the setting. Putting
-	//! it back first is what keeps the session usable: the query that would have run unprotected is
-	//! the one that fails, and the next one runs normally. `any_table_protected` picks which advice
-	//! the message closes with: a database with a policy log but no protected table has no table to
-	//! name and nothing to disable, so it gets a different sentence.
-	void RefuseUnenforced(ClientContext &context, bool any_table_protected);
-	//! Whether the current query has anything for enforcement to refuse running unoptimized for:
-	//! either a protected table, or a policy log, which is enforced for every connection whether or
-	//! not it may bypass - see RLSPolicyStore::HasReachablePolicyLog. `tables_protected` is set to
-	//! the first half alone, which already accounts for bypass. Reads may_bypass, so QueryBegin has to
-	//! have answered it first.
-	bool EnforcementRequired(ClientContext &context, RLSPolicyStore &store, bool &tables_protected);
+	//! Whether a table is protected from this connection, which already accounts for bypass. Reads
+	//! may_bypass, so QueryBegin has to have answered it first.
+	bool TablesProtected(ClientContext &context);
 
 	//! Whether any table was protected when the current query began. CanRequestRebind carries no
 	//! context to look it up with, and QueryBegin runs before anything is planned.
@@ -127,7 +109,7 @@ private:
 	bool enforcement_ran = false;
 	//! Whether QueryBegin has ever run on this connection. Once it has, the state is registered and
 	//! ClientContext calls it for every query from then on, so the one call EnsureQueryBegun has to
-	//! make up for is the first - which is the only one that can reach the optimizer with no state.
+	//! make up for is the first - which is the only one that can be planned with no state.
 	bool query_begun = false;
 	//! What this connection has already reconciled against the store's catalog identity, passed to
 	//! RLSLoadPersistedPolicies on every QueryBegin so the walk is cheap once nothing has moved. A

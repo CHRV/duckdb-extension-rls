@@ -2,14 +2,12 @@
 
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/mutex.hpp"
-#include "duckdb/common/enums/optimizer_type.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/exception/transaction_exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/client_config.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/settings.hpp"
-#include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/main/prepared_statement_data.hpp"
 #include "rls/bypass.hpp"
 #include "rls/policy_persistence.hpp"
@@ -195,57 +193,8 @@ bool RLSTransactionState::AnyTableProtected(ClientContext &context) {
 	return false;
 }
 
-//! Whether either optimizer setting would keep the enforcement pass from running.
-static bool OptimizerWouldSkipRLS(ClientContext &context, bool &optimizer_off, bool &extension_off) {
-	optimizer_off = !Settings::Get<EnableOptimizerSetting>(context);
-	// DuckDB's own accessor rather than reaching into DBConfig::options: the set it reads is
-	// database-wide and its lock is private, so going through the public API is both the only way
-	// and the right one.
-	extension_off = Optimizer::OptimizerDisabled(context, OptimizerType::EXTENSION);
-	return optimizer_off || extension_off;
-}
-
-void RLSTransactionState::RefuseUnenforced(ClientContext &context, bool any_table_protected) {
-	bool optimizer_off, extension_off;
-	OptimizerWouldSkipRLS(context, optimizer_off, extension_off);
-
-	// Putting the settings back before refusing is what keeps the session usable: the query that
-	// would have run unprotected is the one that fails, and the next one runs normally. Both go
-	// through the public setters, which take DBConfig's lock themselves - disabled_optimizers is
-	// shared by every connection, and writing to it unsynchronized corrupts the heap rather than
-	// merely racing. Clearing the whole list rather than one entry is the price of the public API,
-	// and this is an error path.
-	if (optimizer_off) {
-		Settings::Set<EnableOptimizerSetting>(context, SetScope::SESSION, Value::BOOLEAN(true));
-	}
-	if (extension_off) {
-		DBConfig::GetConfig(context).SetOptionByName(Identifier("disabled_optimizers"), Value(""));
-	}
-
-	auto setting_name =
-	    optimizer_off ? "enable_optimizer" : (extension_off ? "disabled_optimizers" : "the optimizer setting");
-	// With no table protected there is nothing the usual advice could name: what is at stake is the
-	// policy log itself, which every connection is refused unfiltered access to regardless of what is
-	// or is not enabled on any table. There is no ALTER TABLE that turns that off.
-	auto advice = any_table_protected
-	                  ? "; disable row-level security on every table it protects if the query really has to run "
-	                    "unoptimized."
-	                  : ". This database keeps a row-level security policy log, and the log is protected by that "
-	                    "same pass, so there is nothing to disable to let the query run unoptimized.";
-	throw PermissionException(
-	    "row-level security is applied while the query is optimized, so running without the optimizer would run "
-	    "without it. %s has been reset and the query refused%s",
-	    setting_name, advice);
-}
-
-bool RLSTransactionState::EnforcementRequired(ClientContext &context, RLSPolicyStore &store,
-                                              bool &tables_protected) {
-	tables_protected = AnyTableProtected(context) && !may_bypass;
-	// The log is enforced for every connection, bypassing or not, so it is a reason to refuse an
-	// unoptimized query even when no table is enabled and even when this connection may bypass -
-	// bypass answers "may this connection read protected tables unfiltered", not "does this database
-	// have a log to protect".
-	return tables_protected || store.HasReachablePolicyLog();
+bool RLSTransactionState::TablesProtected(ClientContext &context) {
+	return AnyTableProtected(context) && !may_bypass;
 }
 
 void RLSTransactionState::QueryBegin(ClientContext &context) {
@@ -285,16 +234,7 @@ void RLSTransactionState::QueryBegin(ClientContext &context) {
 	// answer it happened to read, and caching it here is what makes that true of every caller that
 	// reads may_bypass instead of asking rls/bypass.hpp directly.
 	may_bypass = RLSMayBypass(context);
-	if (!EnforcementRequired(context, store, protecting_anything)) {
-		return;
-	}
-	bool optimizer_off, extension_off;
-	if (!OptimizerWouldSkipRLS(context, optimizer_off, extension_off)) {
-		return;
-	}
-	// Refusing here rather than waiting for OnFinalizePrepare is what gives the clear error for the
-	// ordinary case, where the session turned the optimizer off itself and no race is involved.
-	RefuseUnenforced(context, protecting_anything);
+	protecting_anything = TablesProtected(context);
 }
 
 void RLSTransactionState::EnsureQueryBegun(ClientContext &context) {
@@ -314,25 +254,16 @@ RebindQueryInfo RLSTransactionState::OnFinalizePrepare(ClientContext &context, P
 		return RebindQueryInfo::DO_NOT_REBIND;
 	}
 	if (!prepared.properties.bound_all_parameters) {
-		// Planning stopped before it reached the optimizer, so there is no plan yet for the pass to
-		// have run on. Binding the parameters re-plans, and comes back through here.
+		// Planning stopped before there was a plan for the pass to run on. Binding the parameters
+		// re-plans, and comes back through here.
 		return RebindQueryInfo::DO_NOT_REBIND;
 	}
-	// Asked again rather than read off the snapshot QueryBegin took: protecting_anything can itself go
-	// stale, since another connection can commit enable_rls and a policy in the window between this
-	// query's QueryBegin and its optimizer pass. Reading the snapshot here would let that race through
-	// whenever extension optimizers are also disabled database-wide, because then nothing else asks.
-	// may_bypass is read from the cache rather than asked again: it cannot change mid-query without
-	// this being a different query, so re-deriving it would only repeat a settings lookup for no
-	// different an answer.
-	bool protected_now;
-	if (!EnforcementRequired(context, RLSPolicyStore::Get(context), protected_now)) {
+	// The log is enforced for every connection, bypassing or not, so it counts even when no table is
+	// protected from this one.
+	if (!TablesProtected(context) && !RLSPolicyStore::Get(context).HasReachablePolicyLog()) {
 		return RebindQueryInfo::DO_NOT_REBIND;
 	}
-	// The plan exists and enforcement never saw it. Between QueryBegin and now, someone switched
-	// extension optimizers off database-wide.
-	RefuseUnenforced(context, protected_now);
-	return RebindQueryInfo::DO_NOT_REBIND;
+	throw PermissionException("row-level security was not applied to the plan of this statement, so it is refused");
 }
 
 bool RLSTransactionState::CanRequestRebind() {
