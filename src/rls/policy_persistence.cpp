@@ -121,19 +121,15 @@ static bool IsDuckFileCatalog(Catalog &catalog) {
 //! next time: an in-memory database closes with the process, and a read-only one cannot be written
 //! to at all. Neither is an error - enforcement for the life of the instance is what was asked for
 //! and is what happens - so the caller carries on without a log.
-static optional_ptr<Catalog> LoggableCatalog(ClientContext &context, const string &catalog_name) {
-	auto catalog = Catalog::GetCatalogEntry(context, Identifier(catalog_name));
-	if (!catalog) {
+static shared_ptr<AttachedDatabase> LoggableDatabase(ClientContext &context, idx_t catalog_oid) {
+	auto attached = RLSFindDatabase(context, catalog_oid);
+	if (!attached || !IsDuckFileCatalog(attached->GetCatalog())) {
 		return nullptr;
 	}
-	if (!IsDuckFileCatalog(*catalog)) {
+	if (attached->IsReadOnly() || attached->IsTemporary() || attached->IsSystem()) {
 		return nullptr;
 	}
-	auto &attached = catalog->GetAttached();
-	if (attached.IsReadOnly() || attached.IsTemporary() || attached.IsSystem()) {
-		return nullptr;
-	}
-	return catalog;
+	return attached;
 }
 
 //! Whatever answers to the log's name. Looked up untyped, because the typed lookup throws when the
@@ -284,8 +280,7 @@ static vector<RLSOperation> ReadLog(ClientContext &context, Catalog &catalog, Du
 			// The catalog name is not in the log: it is the name this database happens to be
 			// attached under, which is a property of the session rather than of the file. A
 			// database attached under another alias carries the same policies.
-			op.key.catalog = catalog.GetName().GetIdentifierName();
-			op.catalog_oid = catalog.GetOid();
+			op.key.catalog_oid = catalog.GetOid();
 			op.key.schema = chunk.GetValue(LOG_SCHEMA, row).ToString();
 			op.key.table = chunk.GetValue(LOG_TABLE, row).ToString();
 			op.policy_name = StringOrEmpty(chunk.GetValue(LOG_POLICY, row));
@@ -372,15 +367,9 @@ void RLSLoadPersistedPolicies(ClientContext &context, RLSCatalogMemo &memo) {
 		}
 		auto &catalog = attached->GetCatalog();
 		auto oid = catalog.GetOid();
-		auto name = catalog.GetName().GetIdentifierName();
-		auto seen = memo.resolved.find(oid);
-		if (seen != memo.resolved.end() && seen->second == name) {
+		if (memo.loaded.count(oid) > 0) {
 			continue;
 		}
-		// Every attached database, not only the ones that can hold a log: an in-memory database
-		// attached under an alias a file database used to answer to would otherwise inherit that
-		// file's policies, which is the same bug by another route.
-		store.SyncCatalogIdentity(name, oid);
 		// A log that could not be read is not read again: SQL cannot repair it, and DETACH is the way out.
 		if (IsDuckFileCatalog(catalog) && !store.IsLogUnreadable(oid)) {
 			try {
@@ -400,7 +389,7 @@ void RLSLoadPersistedPolicies(ClientContext &context, RLSCatalogMemo &memo) {
 				store.MarkLogUnreadable(oid, error.RawMessage());
 			}
 		}
-		memo.resolved[oid] = name;
+		memo.loaded.insert(oid);
 	}
 }
 
@@ -408,8 +397,8 @@ void RLSLoadPersistedPolicies(ClientContext &context, RLSCatalogMemo &memo) {
 // Writing
 //===--------------------------------------------------------------------===//
 
-bool RLSDatabasePersists(ClientContext &context, const string &catalog) {
-	return LoggableCatalog(context, catalog) != nullptr;
+bool RLSDatabasePersists(ClientContext &context, idx_t catalog_oid) {
+	return LoggableDatabase(context, catalog_oid) != nullptr;
 }
 
 static void AppendOperation(ClientContext &context, Catalog &catalog, const RLSOperation &op) {
@@ -459,11 +448,11 @@ static void AppendOperation(ClientContext &context, Catalog &catalog, const RLSO
 }
 
 void RLSPersistOperation(ClientContext &context, const RLSOperation &op) {
-	auto catalog = LoggableCatalog(context, op.key.catalog);
-	if (!catalog) {
+	auto attached = LoggableDatabase(context, op.key.catalog_oid);
+	if (!attached) {
 		return;
 	}
-	AppendOperation(context, *catalog, op);
+	AppendOperation(context, attached->GetCatalog(), op);
 }
 
 } // namespace duckdb

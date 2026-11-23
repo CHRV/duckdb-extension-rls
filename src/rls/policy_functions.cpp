@@ -7,6 +7,7 @@
 #include "duckdb/function/table_function.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
+#include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
@@ -14,6 +15,9 @@
 #include "rls/policy_persistence.hpp"
 #include "rls/policy_store.hpp"
 #include "rls/policy_transaction.hpp"
+
+#include <algorithm>
+#include <tuple>
 
 namespace duckdb {
 
@@ -37,8 +41,12 @@ static RLSTableKey ResolveKeyFromTableArgs(ClientContext &context, const vector<
 }
 
 static const ColumnList &GetTableColumns(ClientContext &context, const RLSTableKey &key) {
+	auto database = RLSFindDatabase(context, key.catalog_oid);
+	if (!database) {
+		throw CatalogException("Table '%s' does not exist", RLSTableKeyName(context, key));
+	}
 	auto entry = Catalog::GetEntry<TableCatalogEntry>(
-	    context, QualifiedName(Identifier(key.catalog), Identifier(key.schema), Identifier(key.table)),
+	    context, QualifiedName(database->GetName(), Identifier(key.schema), Identifier(key.table)),
 	    OnEntryNotFound::THROW_EXCEPTION);
 	return entry->GetColumns();
 }
@@ -291,6 +299,23 @@ struct RLSListState : public GlobalTableFunctionState {
 	idx_t offset = 0;
 };
 
+//! Every listed table whose database is still attached, with the alias it is attached under now, in
+//! a stable order so that tests and introspection are deterministic.
+static vector<pair<string, pair<RLSTableKey, RLSTableState>>> ListAttached(ClientContext &context) {
+	vector<pair<string, pair<RLSTableKey, RLSTableState>>> result;
+	for (auto &entry : RLSTransactionState::Get(context).List(context)) {
+		auto database = RLSFindDatabase(context, entry.first.catalog_oid);
+		if (database) {
+			result.emplace_back(database->GetName().GetIdentifierName(), std::move(entry));
+		}
+	}
+	std::sort(result.begin(), result.end(), [](const auto &lhs, const auto &rhs) {
+		return std::tie(lhs.first, lhs.second.first.schema, lhs.second.first.table) <
+		       std::tie(rhs.first, rhs.second.first.schema, rhs.second.first.table);
+	});
+	return result;
+}
+
 static void EmitRows(RLSListState &state, DataChunk &output) {
 	idx_t count = MinValue<idx_t>(STANDARD_VECTOR_SIZE, state.rows.size() - state.offset);
 	for (idx_t i = 0; i < count; i++) {
@@ -313,14 +338,15 @@ static unique_ptr<FunctionData> RLSTablesBind(ClientContext &, TableFunctionBind
 
 static unique_ptr<GlobalTableFunctionState> RLSTablesInit(ClientContext &context, TableFunctionInitInput &) {
 	auto state = make_uniq<RLSListState>();
-	for (auto &entry : RLSTransactionState::Get(context).List(context)) {
+	for (auto &listed : ListAttached(context)) {
+		auto &key = listed.second.first;
+		auto &table = listed.second.second;
 		// Whether this table's policies outlive the instance. False for an in-memory database, where
 		// they have nothing to outlive, and for one attached read-only, where they are lost on close -
 		// which is worth saying out loud rather than discovering at the next open.
-		state->rows.push_back({Value(entry.first.catalog), Value(entry.first.schema), Value(entry.first.table),
-		                       Value::BOOLEAN(entry.second.enabled),
-		                       Value::BIGINT(NumericCast<int64_t>(entry.second.policies.size())),
-		                       Value::BOOLEAN(RLSDatabasePersists(context, entry.first.catalog))});
+		state->rows.push_back({Value(listed.first), Value(key.schema), Value(key.table), Value::BOOLEAN(table.enabled),
+		                       Value::BIGINT(NumericCast<int64_t>(table.policies.size())),
+		                       Value::BOOLEAN(RLSDatabasePersists(context, key.catalog_oid))});
 	}
 	return std::move(state);
 }
@@ -336,9 +362,10 @@ static unique_ptr<FunctionData> RLSPoliciesBind(ClientContext &, TableFunctionBi
 
 static unique_ptr<GlobalTableFunctionState> RLSPoliciesInit(ClientContext &context, TableFunctionInitInput &) {
 	auto state = make_uniq<RLSListState>();
-	for (auto &entry : RLSTransactionState::Get(context).List(context)) {
-		for (auto &policy : entry.second.policies) {
-			state->rows.push_back({Value(entry.first.catalog), Value(entry.first.schema), Value(entry.first.table),
+	for (auto &listed : ListAttached(context)) {
+		auto &key = listed.second.first;
+		for (auto &policy : listed.second.second.policies) {
+			state->rows.push_back({Value(listed.first), Value(key.schema), Value(key.table),
 			                       Value(policy.name), Value::BOOLEAN(policy.permissive),
 			                       Value(RLSCommandToString(policy.command)), Value(policy.using_expr),
 			                       policy.check_expr.empty() ? Value(LogicalType::VARCHAR) : Value(policy.check_expr)});

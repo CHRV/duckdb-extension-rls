@@ -1,5 +1,6 @@
 #pragma once
 
+#include "duckdb/common/unordered_set.hpp"
 #include "rls/policy_store.hpp"
 
 namespace duckdb {
@@ -24,25 +25,21 @@ bool RLSIsPolicyLogSchema(const string &schema);
 //! that rather than leaving the caller to guess.
 void RLSPersistOperation(ClientContext &context, const RLSOperation &op);
 
-//! What one connection has already reconciled against the store, so that the walk below is work
-//! only when something has actually moved. Keyed by oid and holding the alias it was last seen
-//! under, so that a rename - same database, new alias - is noticed as readily as a detach.
+//! The databases one connection has already seen loaded, by catalog oid, so that the walk below is
+//! work only when a database has been attached since. An oid is never handed out again, so a
+//! detached database's entry is never consulted again either.
 struct RLSCatalogMemo {
-	unordered_map<idx_t, string> resolved;
+	unordered_set<idx_t> loaded;
 };
 
-//! Replays the log of every attached database this instance has not read yet, and - via
-//! RLSPolicyStore::SyncCatalogIdentity - reconciles the store's alias-keyed policies against
-//! whichever database each alias currently names. Called at the start of every query, before
-//! anything asks whether a table is protected, so that policies declared before the database was
-//! last closed are in force for the first statement that touches it, and so that a database detached
-//! and replaced under the same alias - or renamed to a new one - is never mistaken for the database
-//! that answered to that alias last time.
+//! Replays the log of every attached database this instance has not read yet. Called at the start
+//! of every query, before anything asks whether a table is protected, so that policies declared
+//! before the database was last closed are in force for the first statement that touches it.
 void RLSLoadPersistedPolicies(ClientContext &context, RLSCatalogMemo &memo);
 
 //! Whether a policy change on this database is written down. False for an in-memory database, whose
 //! policies outlive nothing anyway, and for one attached read-only, whose policies are forgotten
 //! when it closes. Reported by rls_tables() so that the difference is visible rather than silent.
-bool RLSDatabasePersists(ClientContext &context, const string &catalog);
+bool RLSDatabasePersists(ClientContext &context, idx_t catalog_oid);
 
 } // namespace duckdb

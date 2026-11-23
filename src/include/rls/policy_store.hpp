@@ -4,7 +4,6 @@
 #include "duckdb/common/atomic.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/unordered_map.hpp"
-#include "duckdb/common/unordered_set.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/planner/expression.hpp"
 #include "duckdb/storage/object_cache.hpp"
@@ -47,24 +46,23 @@ struct RLSPolicy {
 	}
 };
 
-//! Fully qualified identity of a table. The catalog name is part of the key so that
-//! same-named tables in different attached databases never share policies.
+//! Fully qualified identity of a table. The database is identified by its catalog oid rather than by
+//! the alias it is attached under: an alias moves - ALTER DATABASE ... SET ALIAS TO, or a DETACH and
+//! a different database attached in its place - while an oid names one attached database for as long
+//! as it is attached, and DatabaseManager::NextOid never hands it out again.
 struct RLSTableKey {
-	string catalog;
+	idx_t catalog_oid = DConstants::INVALID_INDEX;
 	string schema;
 	string table;
 
 	bool operator==(const RLSTableKey &other) const {
-		return catalog == other.catalog && schema == other.schema && table == other.table;
-	}
-	string ToString() const {
-		return catalog + "." + schema + "." + table;
+		return catalog_oid == other.catalog_oid && schema == other.schema && table == other.table;
 	}
 };
 
 struct RLSTableKeyHash {
 	size_t operator()(const RLSTableKey &key) const {
-		return std::hash<string>()(key.catalog) ^ (std::hash<string>()(key.schema) << 1) ^
+		return std::hash<idx_t>()(key.catalog_oid) ^ (std::hash<string>()(key.schema) << 1) ^
 		       (std::hash<string>()(key.table) << 2);
 	}
 };
@@ -79,10 +77,6 @@ enum class RLSOperationType : uint8_t { ENABLE_TABLE, DISABLE_TABLE, ADD_POLICY,
 struct RLSOperation {
 	RLSOperationType type;
 	RLSTableKey key;
-	//! Oid of the database key.catalog named when the operation was made. The alias can move before
-	//! the operation lands - ALTER DATABASE ... SET ALIAS TO, from any connection - and the oid is
-	//! what lets the store file it under whatever that database is called by then.
-	idx_t catalog_oid = DConstants::INVALID_INDEX;
 	//! Set for ADD_POLICY.
 	RLSPolicy policy;
 	//! Set for DROP_POLICY.
@@ -122,10 +116,6 @@ public:
 
 	//! Commits a batch of operations atomically. Called from RLSTransactionState on COMMIT.
 	void Apply(const vector<RLSOperation> &operations);
-	//! Points each operation's key at the alias the store currently files its database under, so a
-	//! transaction's pending changes follow a rename the same way committed ones do, and drops the
-	//! ones whose database has since been replaced under its alias.
-	void UpdateCatalogNames(vector<RLSOperation> &operations);
 
 	//! Committed state of a table, whether or not RLS is enabled on it. Returns false when the
 	//! table was never registered. Read through RLSTransactionState rather than directly, so that
@@ -147,23 +137,13 @@ public:
 	//! refused to every query rather than read unprotected, while queries that touch nothing in it -
 	//! DETACH included - keep working. Cleared by the next successful load.
 	void MarkLogUnreadable(idx_t oid, string reason);
-	//! Whether the database currently attached as `catalog` has a log that could not be read, and if
-	//! so why. Cheap while no log is unreadable, which is the case on every scan of a healthy instance.
-	bool TryGetUnreadableLog(const string &catalog, string &reason);
+	//! Whether this database has a log that could not be read, and if so why. Cheap while no log is
+	//! unreadable, which is the case on every scan of a healthy instance.
+	bool TryGetUnreadableLog(idx_t oid, string &reason);
 	bool HasUnreadableLog() const;
 	bool IsLogUnreadable(idx_t oid);
 	//! Reserves the next sequence number for an operation about to be appended to that database's log.
 	int64_t ReserveLogSequence(idx_t oid);
-
-	//! Reconciles `tables`, which is keyed by alias, against which database that alias currently
-	//! names. An alias can move in either direction since the last time this was asked: the database
-	//! it named can have been detached and a different one attached in its place, or the database
-	//! that still holds the alias can have been renamed to a different one with
-	//! ALTER DATABASE ... SET ALIAS TO. Only the second case means the entries recorded under the
-	//! alias are still about the right database, so this tells the two apart and either drops or
-	//! re-keys accordingly. Called once per query per attached database, from RLSLoadPersistedPolicies,
-	//! before anything asks whether a table under that alias is protected.
-	void SyncCatalogIdentity(const string &name, idx_t oid);
 
 	//! The question enforcement asks about authority; see rls/bypass.hpp. Held here because it is
 	//! scoped exactly as the policies are - one database, unreachable from SQL, for the life of the
@@ -204,17 +184,8 @@ public:
 
 private:
 	//! Recomputes enabled_tables from scratch. Requires store_lock to already be held: it walks
-	//! `tables`, which is only ever safe to read under that lock. Factored out of Apply so that
-	//! SyncCatalogIdentity can keep the count right after it purges or re-keys entries too, without
-	//! duplicating the walk.
+	//! `tables`, which is only ever safe to read under that lock.
 	void RecomputeEnabledTables();
-	//! The key `operation` belongs under now: its own, with the catalog replaced by the alias its
-	//! database is currently filed under when the store knows it. False when that database has been
-	//! replaced under its alias, so the operation belongs to nothing still attached. Requires
-	//! store_lock.
-	bool CurrentKey(const RLSOperation &operation, RLSTableKey &key) const;
-	//! Removes every entry recorded under `catalog` and returns them. Requires store_lock.
-	vector<pair<RLSTableKey, RLSTableState>> ExtractCatalog(const string &catalog);
 
 	mutex store_lock;
 	unordered_map<RLSTableKey, RLSTableState, RLSTableKeyHash> tables;
@@ -225,18 +196,6 @@ private:
 	//! unreadable_count mirrors its size so the scan path can skip the lock while it is empty.
 	unordered_map<idx_t, string> unreadable_logs;
 	atomic<idx_t> unreadable_count {0};
-	//! Which database each catalog alias currently names, and the alias each database currently
-	//! answers to. `tables` is keyed by the alias, because that is what a query names a table by - but
-	//! an alias is a property of this session, not of the file, and it moves in both directions: a
-	//! database can be detached and another attached in its place, and a database can be renamed with
-	//! ALTER DATABASE ... SET ALIAS TO. Keeping both directions is what lets SyncCatalogIdentity tell
-	//! those two apart, since only one of them means the policies recorded under the alias are still
-	//! the right ones.
-	unordered_map<string, idx_t> oid_by_catalog_name;
-	unordered_map<idx_t, string> catalog_name_by_oid;
-	//! Oids SyncCatalogIdentity dropped because another database took their alias. An operation
-	//! made against one of them must not land under that alias, which now names someone else.
-	unordered_set<idx_t> replaced_oids;
 	atomic<idx_t> enabled_tables {0};
 	//! nullptr until an embedder installs a check; see BypassCheckIsDefault.
 	atomic<rls_bypass_check_t> bypass_check {nullptr};
@@ -263,7 +222,11 @@ private:
 RLSTableKey ResolveRLSTableKey(ClientContext &context, const string &qualified_name);
 RLSTableKey ResolveRLSTableKey(ClientContext &context, const string &schema, const string &table);
 //! Key for an already-resolved catalog entry.
-RLSTableKey RLSTableKeyFor(const TableCatalogEntry &entry);
+RLSTableKey RLSTableKeyFor(TableCatalogEntry &entry);
+//! The attached database whose catalog has this oid, or nothing once it has been detached.
+shared_ptr<AttachedDatabase> RLSFindDatabase(ClientContext &context, idx_t catalog_oid);
+//! "database.schema.table" for messages, with the alias the database is attached under right now.
+string RLSTableKeyName(ClientContext &context, const RLSTableKey &key);
 
 struct BoundRLSExpression {
 	unique_ptr<Expression> expression;

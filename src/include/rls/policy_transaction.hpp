@@ -111,10 +111,10 @@ private:
 	//! ClientContext calls it for every query from then on, so the one call EnsureQueryBegun has to
 	//! make up for is the first - which is the only one that can be planned with no state.
 	bool query_begun = false;
-	//! What this connection has already reconciled against the store's catalog identity, passed to
-	//! RLSLoadPersistedPolicies on every QueryBegin so the walk is cheap once nothing has moved. A
-	//! detached database's entry is left in here on purpose: it costs one map slot and is never
-	//! consulted again, since DatabaseManager::NextOid never reuses an oid.
+	//! The databases this connection has already seen loaded, passed to RLSLoadPersistedPolicies on
+	//! every QueryBegin so the walk is cheap once nothing has been attached. A detached database's
+	//! entry is left in here on purpose: it costs one slot and is never consulted again, since
+	//! DatabaseManager::NextOid never reuses an oid.
 	RLSCatalogMemo catalog_memo;
 	//! Whether this transaction currently holds RLSPolicyStore's policy-change lock. Set the first
 	//! time Push takes it, and not reset until ReleasePolicyChange runs on commit or rollback - a

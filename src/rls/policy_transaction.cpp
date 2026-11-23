@@ -1,6 +1,5 @@
 #include "rls/policy_transaction.hpp"
 
-#include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/exception/transaction_exception.hpp"
@@ -12,7 +11,6 @@
 #include "rls/bypass.hpp"
 #include "rls/policy_persistence.hpp"
 
-#include <algorithm>
 
 namespace duckdb {
 
@@ -44,16 +42,12 @@ void RLSTransactionState::Push(ClientContext &context, RLSOperation op) {
 	// log has not been replayed into this instance, an existing policy of this name would read as
 	// absent and be silently replaced instead of reported as a duplicate. QueryBegin already replays
 	// before every query, so this is ordinarily a no-op - the memo it shares with QueryBegin costs
-	// one comparison once nothing has moved - but Push should not have to trust that QueryBegin ran
-	// first.
+	// one lookup per attached database once nothing has moved - but Push should not have to trust
+	// that QueryBegin ran first.
 	RLSLoadPersistedPolicies(context, catalog_memo);
 	string unreadable;
-	if (RLSPolicyStore::Get(context).TryGetUnreadableLog(op.key.catalog, unreadable)) {
+	if (RLSPolicyStore::Get(context).TryGetUnreadableLog(op.key.catalog_oid, unreadable)) {
 		throw InvalidInputException("%s", unreadable);
-	}
-	auto catalog = Catalog::GetCatalogEntry(context, Identifier(op.key.catalog));
-	if (catalog) {
-		op.catalog_oid = catalog->GetOid();
 	}
 
 	if (RLSIsPolicyLog(op.key)) {
@@ -82,7 +76,8 @@ void RLSTransactionState::Push(ClientContext &context, RLSOperation op) {
 	case RLSOperationType::ADD_POLICY:
 		for (auto &existing : state.policies) {
 			if (StringUtil::CIEquals(existing.name, op.policy.name)) {
-				throw CatalogException("Policy '%s' already exists on table '%s'", op.policy.name, op.key.ToString());
+				throw CatalogException("Policy '%s' already exists on table '%s'", op.policy.name,
+				                       RLSTableKeyName(context, op.key));
 			}
 		}
 		break;
@@ -95,7 +90,8 @@ void RLSTransactionState::Push(ClientContext &context, RLSOperation op) {
 			}
 		}
 		if (!found) {
-			throw CatalogException("Policy '%s' does not exist on table '%s'", op.policy_name, op.key.ToString());
+			throw CatalogException("Policy '%s' does not exist on table '%s'", op.policy_name,
+			                       RLSTableKeyName(context, op.key));
 		}
 		break;
 	}
@@ -131,7 +127,7 @@ bool RLSTransactionState::TryGetEnabledState(ClientContext &context, const RLSTa
 	// refused rather than read unprotected - to a bypassing connection too, since nobody can say what
 	// the log would have granted.
 	string unreadable;
-	if (log_unreadable && RLSPolicyStore::Get(context).TryGetUnreadableLog(key.catalog, unreadable)) {
+	if (log_unreadable && RLSPolicyStore::Get(context).TryGetUnreadableLog(key.catalog_oid, unreadable)) {
 		throw InvalidInputException("%s", unreadable);
 	}
 	if (may_bypass) {
@@ -165,11 +161,6 @@ vector<pair<RLSTableKey, RLSTableState>> RLSTransactionState::List(ClientContext
 			committed.emplace_back(op.key, std::move(state));
 		}
 	}
-
-	std::sort(committed.begin(), committed.end(),
-	          [](const pair<RLSTableKey, RLSTableState> &lhs, const pair<RLSTableKey, RLSTableState> &rhs) {
-		          return lhs.first.ToString() < rhs.first.ToString();
-	          });
 	return committed;
 }
 
@@ -217,11 +208,6 @@ void RLSTransactionState::QueryBegin(ClientContext &context) {
 	// installed a check on never clears anything, so the ordinary SET rls_bypass path is untouched.
 	auto &store = RLSPolicyStore::Get(context);
 	log_unreadable = store.HasUnreadableLog();
-	// After the reconcile above, which is what notices a rename: changes this transaction has not
-	// committed yet follow it too, so its own queries keep seeing them under the new alias.
-	if (!pending.empty()) {
-		store.UpdateCatalogNames(pending);
-	}
 	auto generation = store.GetBypassCheckGeneration();
 	if (generation != bypass_generation_seen) {
 		bypass_generation_seen = generation;

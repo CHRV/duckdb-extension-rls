@@ -270,10 +270,11 @@ ATTACH 'docs.db' AS anything_you_like;
 SELECT * FROM anything_you_like.main.docs;   -- filtered by the policies in docs.db
 ```
 
-The alias is how a query reaches the database, not what identifies it, and the extension tracks
-that distinction rather than the alias alone. Re-using an alias for a different database - detach
-it, attach something else in its place - drops what was recorded under that alias, because it now
-names a different file with policies of its own or none at all:
+The alias is how a query reaches the database, not what identifies it: policies are filed under the
+attached database's catalog oid, which DuckDB never hands out twice. Renaming a database with
+`ALTER DATABASE ... SET ALIAS TO` keeps its oid and its policies, including changes not committed
+yet. Re-using an alias for a different database - detach it, attach something else in its place -
+reaches a different oid, which has policies of its own or none at all:
 
 ```sql
 ATTACH 'docs.db' AS db;
@@ -481,14 +482,10 @@ subquery are refused when the policy is declared - as they are in PostgreSQL.
 
 ## Known gaps
 
-- **A `DETACH` with no matching `ATTACH` afterwards leaves that alias's entries in place.** The
-  store only reconciles an alias against what it currently names, which happens when a query
-  reaches it - a `DETACH` with nothing attached in its place is never reached again, so its table
-  and policies stay recorded under an alias no query can resolve any more. Nothing is mis-filtered
-  by this: no table is reachable under that alias to filter wrongly. The only visible effect is that
-  `rls_tables()` goes on listing it, and `HasEnabledTable()` goes on counting it, which keeps
-  prepared statements re-planned on every execution. That is the fail-closed direction, so it is
-  left alone rather than given a `DETACH` hook.
+- **A detached database's entries stay in memory.** Its oid is never attached again, so nothing is
+  mis-filtered and `rls_tables()` no longer lists them, but `HasEnabledTable()` goes on counting
+  them, which keeps prepared statements re-planned on every execution. That is the fail-closed
+  direction, so it is left alone rather than given a `DETACH` hook.
 - **No users and no roles.** No `TO role` clause, no role hierarchy, and nothing that identifies a
   connection. `rls_bypass` is the nearest thing to PostgreSQL's `BYPASSRLS`, and there is no
   equivalent of `FORCE ROW LEVEL SECURITY` - both of those rest on object ownership, which DuckDB

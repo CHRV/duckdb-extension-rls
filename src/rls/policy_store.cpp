@@ -4,14 +4,15 @@
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/database.hpp"
+#include "duckdb/main/database_manager.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/parser/qualified_name.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression_binder.hpp"
 
-#include <algorithm>
 
 namespace duckdb {
 
@@ -94,38 +95,6 @@ void ApplyRLSOperation(RLSTableState &state, const RLSOperation &operation) {
 	}
 }
 
-bool RLSPolicyStore::CurrentKey(const RLSOperation &operation, RLSTableKey &key) const {
-	// Resolved here, under the same lock SyncCatalogIdentity re-keys under, rather than against the
-	// catalog: if the store has not seen a rename yet, the old alias is the one its entries are still
-	// under, and the next sync carries this operation along with them. A database the store does not
-	// track - a temporary one - keeps the alias it was named by.
-	key = operation.key;
-	if (operation.catalog_oid == DConstants::INVALID_INDEX) {
-		return true;
-	}
-	if (replaced_oids.count(operation.catalog_oid) > 0) {
-		return false;
-	}
-	auto name = catalog_name_by_oid.find(operation.catalog_oid);
-	if (name != catalog_name_by_oid.end()) {
-		key.catalog = name->second;
-	}
-	return true;
-}
-
-void RLSPolicyStore::UpdateCatalogNames(vector<RLSOperation> &operations) {
-	lock_guard<mutex> guard(store_lock);
-	vector<RLSOperation> current;
-	for (auto &operation : operations) {
-		RLSTableKey key;
-		if (CurrentKey(operation, key)) {
-			operation.key = std::move(key);
-			current.push_back(std::move(operation));
-		}
-	}
-	operations = std::move(current);
-}
-
 void RLSPolicyStore::RecomputeEnabledTables() {
 	idx_t enabled = 0;
 	for (auto &entry : tables) {
@@ -145,18 +114,14 @@ void RLSPolicyStore::Apply(const vector<RLSOperation> &operations) {
 	// produces today and which a fifth enumerator would.
 	unordered_map<RLSTableKey, RLSTableState, RLSTableKeyHash> updated;
 	for (auto &operation : operations) {
-		RLSTableKey key;
-		if (!CurrentKey(operation, key)) {
-			continue;
-		}
-		auto entry = updated.find(key);
+		auto entry = updated.find(operation.key);
 		if (entry == updated.end()) {
 			RLSTableState state;
-			auto existing = tables.find(key);
+			auto existing = tables.find(operation.key);
 			if (existing != tables.end()) {
 				state = existing->second;
 			}
-			entry = updated.emplace(std::move(key), std::move(state)).first;
+			entry = updated.emplace(operation.key, std::move(state)).first;
 		}
 		ApplyRLSOperation(entry->second, operation);
 	}
@@ -204,16 +169,12 @@ bool RLSPolicyStore::IsLogUnreadable(idx_t oid) {
 	return unreadable_logs.find(oid) != unreadable_logs.end();
 }
 
-bool RLSPolicyStore::TryGetUnreadableLog(const string &catalog, string &reason) {
+bool RLSPolicyStore::TryGetUnreadableLog(idx_t oid, string &reason) {
 	if (unreadable_count == 0) {
 		return false;
 	}
 	lock_guard<mutex> guard(store_lock);
-	auto oid = oid_by_catalog_name.find(catalog);
-	if (oid == oid_by_catalog_name.end()) {
-		return false;
-	}
-	auto entry = unreadable_logs.find(oid->second);
+	auto entry = unreadable_logs.find(oid);
 	if (entry == unreadable_logs.end()) {
 		return false;
 	}
@@ -224,67 +185,6 @@ bool RLSPolicyStore::TryGetUnreadableLog(const string &catalog, string &reason) 
 int64_t RLSPolicyStore::ReserveLogSequence(idx_t oid) {
 	lock_guard<mutex> guard(store_lock);
 	return loaded_catalogs[oid]++;
-}
-
-vector<pair<RLSTableKey, RLSTableState>> RLSPolicyStore::ExtractCatalog(const string &catalog) {
-	// Collected rather than handed out while iterating, so that a caller re-inserting what it gets
-	// back cannot trigger a rehash under a live iterator.
-	vector<pair<RLSTableKey, RLSTableState>> extracted;
-	for (auto it = tables.begin(); it != tables.end();) {
-		if (it->first.catalog == catalog) {
-			extracted.emplace_back(it->first, std::move(it->second));
-			it = tables.erase(it);
-		} else {
-			++it;
-		}
-	}
-	return extracted;
-}
-
-void RLSPolicyStore::SyncCatalogIdentity(const string &name, idx_t oid) {
-	lock_guard<mutex> guard(store_lock);
-
-	auto by_name = oid_by_catalog_name.find(name);
-	if (by_name != oid_by_catalog_name.end() && by_name->second == oid) {
-		// The common case: this alias still names the database it named last time this was asked.
-		return;
-	}
-
-	bool changed = false;
-	if (by_name != oid_by_catalog_name.end()) {
-		// The alias now names a different database - it was detached and something else attached in
-		// its place. Everything recorded under it belongs to the database that is gone, and nothing
-		// will ever ask for it again under the old oid, since DatabaseManager::NextOid only increments.
-		auto stale_oid = by_name->second;
-		ExtractCatalog(name);
-		catalog_name_by_oid.erase(stale_oid);
-		loaded_catalogs.erase(stale_oid);
-		unreadable_logs.erase(stale_oid);
-		unreadable_count = unreadable_logs.size();
-		replaced_oids.insert(stale_oid);
-		changed = true;
-	}
-
-	auto by_oid = catalog_name_by_oid.find(oid);
-	if (by_oid != catalog_name_by_oid.end() && by_oid->second != name) {
-		// The same database has been renamed with ALTER DATABASE ... SET ALIAS TO. It is the same file
-		// with the same policies, so its entries are re-keyed to the new alias rather than dropped, and
-		// loaded_catalogs is left alone - the log has already been replayed and the oid has not changed.
-		auto old_name = by_oid->second;
-		for (auto &entry : ExtractCatalog(old_name)) {
-			entry.first.catalog = name;
-			tables[std::move(entry.first)] = std::move(entry.second);
-		}
-		oid_by_catalog_name.erase(old_name);
-		changed = true;
-	}
-
-	if (changed) {
-		RecomputeEnabledTables();
-	}
-
-	oid_by_catalog_name[name] = oid;
-	catalog_name_by_oid[oid] = name;
 }
 
 void RLSPolicyStore::SetBypassCheck(rls_bypass_check_t check) {
@@ -340,20 +240,30 @@ vector<pair<RLSTableKey, RLSTableState>> RLSPolicyStore::List() {
 	for (auto &entry : tables) {
 		result.emplace_back(entry.first, entry.second);
 	}
-	// Stable output so that tests and introspection are deterministic.
-	std::sort(result.begin(), result.end(),
-	          [](const pair<RLSTableKey, RLSTableState> &lhs, const pair<RLSTableKey, RLSTableState> &rhs) {
-		          return lhs.first.ToString() < rhs.first.ToString();
-	          });
 	return result;
 }
 
-RLSTableKey RLSTableKeyFor(const TableCatalogEntry &entry) {
+RLSTableKey RLSTableKeyFor(TableCatalogEntry &entry) {
 	RLSTableKey key;
-	key.catalog = entry.ParentCatalog().GetName().GetIdentifierName();
+	key.catalog_oid = entry.ParentCatalog().GetOid();
 	key.schema = entry.ParentSchema().name.GetIdentifierName();
 	key.table = entry.name.GetIdentifierName();
 	return key;
+}
+
+shared_ptr<AttachedDatabase> RLSFindDatabase(ClientContext &context, idx_t catalog_oid) {
+	for (auto &attached : DatabaseManager::Get(context).GetDatabases(context)) {
+		if (attached->GetCatalog().GetOid() == catalog_oid) {
+			return attached;
+		}
+	}
+	return nullptr;
+}
+
+string RLSTableKeyName(ClientContext &context, const RLSTableKey &key) {
+	auto database = RLSFindDatabase(context, key.catalog_oid);
+	auto catalog = database ? database->GetName().GetIdentifierName() : string("(detached)");
+	return catalog + "." + key.schema + "." + key.table;
 }
 
 static RLSTableKey ResolveFromQualifiedName(ClientContext &context, QualifiedName name) {

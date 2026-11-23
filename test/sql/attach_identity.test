@@ -263,3 +263,9 @@ SELECT count(*) FROM rls_tables() WHERE database_name = 'fresh' AND rls_enabled;
 
 statement ok
 DETACH fresh;
+
+# A detached database's tables are no longer listed: its oid is never attached again.
+query I
+SELECT count(*) FROM rls_tables() WHERE database_name = 'fresh';
+----
+0
