@@ -7,28 +7,12 @@
 // per-connection state SQL can neither write nor see.
 
 #include "duckdb.hpp"
+#include "test_util.hpp"
 #include "rls/bypass.hpp"
 
 #include <cstdio>
 
 using namespace duckdb;
-
-static int failures = 0;
-
-static void Check(const char *what, bool ok) {
-	printf("%-58s %s\n", what, ok ? "ok" : "FAILED");
-	if (!ok) {
-		failures++;
-	}
-}
-
-static int64_t VisibleRows(Connection &connection) {
-	auto result = connection.Query("SELECT count(*) FROM t");
-	if (result->HasError()) {
-		return -1;
-	}
-	return result->GetValue(0, 0).GetValue<int64_t>();
-}
 
 //! What an application's own authorisation state looks like: per connection, and reachable only
 //! from C++ - registered_state is not addressable from SQL.

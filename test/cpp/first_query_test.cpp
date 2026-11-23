@@ -20,29 +20,13 @@
 // ClientContext to call QueryBegin on normally). Both must print 1 after the fix.
 
 #include "duckdb.hpp"
+#include "test_util.hpp"
 #include "rls/policy_transaction.hpp"
 
 #include <cstdio>
 #include <cstdlib>
 
 using namespace duckdb;
-
-static int failures = 0;
-
-static void Check(const char *what, bool ok) {
-	printf("%-58s %s\n", what, ok ? "ok" : "FAILED");
-	if (!ok) {
-		failures++;
-	}
-}
-
-static int64_t VisibleRows(Connection &connection) {
-	auto result = connection.Query("SELECT count(*) FROM t");
-	if (result->HasError()) {
-		return -1;
-	}
-	return result->GetValue(0, 0).GetValue<int64_t>();
-}
 
 int main() {
 	// A file, not an in-memory database: the point of the bug is a policy that lives on disk and has

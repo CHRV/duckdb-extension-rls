@@ -8,19 +8,11 @@
 //     make test_policy_race
 
 #include "duckdb.hpp"
+#include "test_util.hpp"
 
 #include <cstdio>
 
 using namespace duckdb;
-
-static int failures = 0;
-
-static void Check(const char *what, bool ok) {
-	printf("%-58s %s\n", what, ok ? "ok" : "FAILED");
-	if (!ok) {
-		failures++;
-	}
-}
 
 template <class RESULT>
 static bool ErrorMentions(unique_ptr<RESULT> &result, const char *needle) {
