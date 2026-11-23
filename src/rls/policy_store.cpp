@@ -94,6 +94,38 @@ void ApplyRLSOperation(RLSTableState &state, const RLSOperation &operation) {
 	}
 }
 
+bool RLSPolicyStore::CurrentKey(const RLSOperation &operation, RLSTableKey &key) const {
+	// Resolved here, under the same lock SyncCatalogIdentity re-keys under, rather than against the
+	// catalog: if the store has not seen a rename yet, the old alias is the one its entries are still
+	// under, and the next sync carries this operation along with them. A database the store does not
+	// track - a temporary one - keeps the alias it was named by.
+	key = operation.key;
+	if (operation.catalog_oid == DConstants::INVALID_INDEX) {
+		return true;
+	}
+	if (replaced_oids.count(operation.catalog_oid) > 0) {
+		return false;
+	}
+	auto name = catalog_name_by_oid.find(operation.catalog_oid);
+	if (name != catalog_name_by_oid.end()) {
+		key.catalog = name->second;
+	}
+	return true;
+}
+
+void RLSPolicyStore::UpdateCatalogNames(vector<RLSOperation> &operations) {
+	lock_guard<mutex> guard(store_lock);
+	vector<RLSOperation> current;
+	for (auto &operation : operations) {
+		RLSTableKey key;
+		if (CurrentKey(operation, key)) {
+			operation.key = std::move(key);
+			current.push_back(std::move(operation));
+		}
+	}
+	operations = std::move(current);
+}
+
 void RLSPolicyStore::RecomputeEnabledTables() {
 	idx_t enabled = 0;
 	for (auto &entry : tables) {
@@ -113,14 +145,18 @@ void RLSPolicyStore::Apply(const vector<RLSOperation> &operations) {
 	// produces today and which a fifth enumerator would.
 	unordered_map<RLSTableKey, RLSTableState, RLSTableKeyHash> updated;
 	for (auto &operation : operations) {
-		auto entry = updated.find(operation.key);
+		RLSTableKey key;
+		if (!CurrentKey(operation, key)) {
+			continue;
+		}
+		auto entry = updated.find(key);
 		if (entry == updated.end()) {
 			RLSTableState state;
-			auto existing = tables.find(operation.key);
+			auto existing = tables.find(key);
 			if (existing != tables.end()) {
 				state = existing->second;
 			}
-			entry = updated.emplace(operation.key, std::move(state)).first;
+			entry = updated.emplace(std::move(key), std::move(state)).first;
 		}
 		ApplyRLSOperation(entry->second, operation);
 	}
@@ -143,12 +179,46 @@ void RLSPolicyStore::MarkCatalogLoaded(idx_t oid, int64_t next_sequence) {
 	lock_guard<mutex> guard(store_lock);
 	// Two connections racing on their first query both replay, and both land here. Keeping the
 	// higher sequence number is what stops the loser from handing out numbers already in the log.
-	auto entry = loaded_catalogs.find(oid);
-	if (entry == loaded_catalogs.end()) {
-		loaded_catalogs[oid] = next_sequence;
-		return;
+	// A fresh entry starts at 0, which next_sequence never goes below.
+	auto &next = loaded_catalogs[oid];
+	next = MaxValue<int64_t>(next, next_sequence);
+	unreadable_logs.erase(oid);
+	unreadable_count = unreadable_logs.size();
+}
+
+void RLSPolicyStore::MarkLogUnreadable(idx_t oid, string reason) {
+	lock_guard<mutex> guard(store_lock);
+	unreadable_logs[oid] = std::move(reason);
+	unreadable_count = unreadable_logs.size();
+}
+
+bool RLSPolicyStore::HasUnreadableLog() const {
+	return unreadable_count > 0;
+}
+
+bool RLSPolicyStore::IsLogUnreadable(idx_t oid) {
+	if (unreadable_count == 0) {
+		return false;
 	}
-	entry->second = MaxValue<int64_t>(entry->second, next_sequence);
+	lock_guard<mutex> guard(store_lock);
+	return unreadable_logs.find(oid) != unreadable_logs.end();
+}
+
+bool RLSPolicyStore::TryGetUnreadableLog(const string &catalog, string &reason) {
+	if (unreadable_count == 0) {
+		return false;
+	}
+	lock_guard<mutex> guard(store_lock);
+	auto oid = oid_by_catalog_name.find(catalog);
+	if (oid == oid_by_catalog_name.end()) {
+		return false;
+	}
+	auto entry = unreadable_logs.find(oid->second);
+	if (entry == unreadable_logs.end()) {
+		return false;
+	}
+	reason = entry->second;
+	return true;
 }
 
 int64_t RLSPolicyStore::ReserveLogSequence(idx_t oid, idx_t count) {
@@ -157,6 +227,21 @@ int64_t RLSPolicyStore::ReserveLogSequence(idx_t oid, idx_t count) {
 	auto first = next;
 	next += NumericCast<int64_t>(count);
 	return first;
+}
+
+vector<pair<RLSTableKey, RLSTableState>> RLSPolicyStore::ExtractCatalog(const string &catalog) {
+	// Collected rather than handed out while iterating, so that a caller re-inserting what it gets
+	// back cannot trigger a rehash under a live iterator.
+	vector<pair<RLSTableKey, RLSTableState>> extracted;
+	for (auto it = tables.begin(); it != tables.end();) {
+		if (it->first.catalog == catalog) {
+			extracted.emplace_back(it->first, std::move(it->second));
+			it = tables.erase(it);
+		} else {
+			++it;
+		}
+	}
+	return extracted;
 }
 
 void RLSPolicyStore::SyncCatalogIdentity(const string &name, idx_t oid) {
@@ -169,20 +254,17 @@ void RLSPolicyStore::SyncCatalogIdentity(const string &name, idx_t oid) {
 	}
 
 	bool changed = false;
-	if (by_name != oid_by_catalog_name.end() && by_name->second != oid) {
+	if (by_name != oid_by_catalog_name.end()) {
 		// The alias now names a different database - it was detached and something else attached in
 		// its place. Everything recorded under it belongs to the database that is gone, and nothing
 		// will ever ask for it again under the old oid, since DatabaseManager::NextOid only increments.
 		auto stale_oid = by_name->second;
-		for (auto it = tables.begin(); it != tables.end();) {
-			if (it->first.catalog == name) {
-				it = tables.erase(it);
-			} else {
-				++it;
-			}
-		}
+		ExtractCatalog(name);
 		catalog_name_by_oid.erase(stale_oid);
 		loaded_catalogs.erase(stale_oid);
+		unreadable_logs.erase(stale_oid);
+		unreadable_count = unreadable_logs.size();
+		replaced_oids.insert(stale_oid);
 		changed = true;
 	}
 
@@ -191,22 +273,9 @@ void RLSPolicyStore::SyncCatalogIdentity(const string &name, idx_t oid) {
 		// The same database has been renamed with ALTER DATABASE ... SET ALIAS TO. It is the same file
 		// with the same policies, so its entries are re-keyed to the new alias rather than dropped, and
 		// loaded_catalogs is left alone - the log has already been replayed and the oid has not changed.
-		// The rename is collected into a side vector rather than re-inserted while iterating: inserting
-		// into an unordered_map mid-traversal can trigger a rehash, which would invalidate `it` along
-		// with every other iterator into the entries not yet visited.
 		auto old_name = by_oid->second;
-		vector<pair<RLSTableKey, RLSTableState>> renamed;
-		for (auto it = tables.begin(); it != tables.end();) {
-			if (it->first.catalog == old_name) {
-				auto key = it->first;
-				key.catalog = name;
-				renamed.emplace_back(std::move(key), std::move(it->second));
-				it = tables.erase(it);
-			} else {
-				++it;
-			}
-		}
-		for (auto &entry : renamed) {
+		for (auto &entry : ExtractCatalog(old_name)) {
+			entry.first.catalog = name;
 			tables[std::move(entry.first)] = std::move(entry.second);
 		}
 		oid_by_catalog_name.erase(old_name);
@@ -222,11 +291,7 @@ void RLSPolicyStore::SyncCatalogIdentity(const string &name, idx_t oid) {
 }
 
 void RLSPolicyStore::SetBypassCheck(rls_bypass_check_t check) {
-	bypass_check = check ? check : RLSBypassFromSetting;
-	// Recorded here, at the one place that ever changes the check, rather than derived later by
-	// comparing pointers - see the field comment on bypass_check_is_default for why that comparison
-	// is not safe to make.
-	bypass_check_is_default = check == nullptr;
+	bypass_check = check;
 	// Bumped unconditionally, including when the new check is the same pointer as the old one: what
 	// matters to a connection deciding whether to forget its own setting is whether this ran again,
 	// not whether the answer actually changed.
@@ -238,7 +303,7 @@ rls_bypass_check_t RLSPolicyStore::GetBypassCheck() const {
 }
 
 bool RLSPolicyStore::BypassCheckIsDefault() const {
-	return bypass_check_is_default;
+	return bypass_check.load() == nullptr;
 }
 
 idx_t RLSPolicyStore::GetBypassCheckGeneration() const {

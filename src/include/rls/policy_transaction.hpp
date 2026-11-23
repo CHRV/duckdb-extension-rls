@@ -102,16 +102,16 @@ private:
 	//! the message closes with: a database with a policy log but no protected table has no table to
 	//! name and nothing to disable, so it gets a different sentence.
 	void RefuseUnenforced(ClientContext &context, bool any_table_protected);
+	//! Whether the current query has anything for enforcement to refuse running unoptimized for:
+	//! either a protected table, or a policy log, which is enforced for every connection whether or
+	//! not it may bypass - see RLSPolicyStore::HasReachablePolicyLog. `tables_protected` is set to
+	//! the first half alone, which already accounts for bypass. Reads may_bypass, so QueryBegin has to
+	//! have answered it first.
+	bool EnforcementRequired(ClientContext &context, RLSPolicyStore &store, bool &tables_protected);
 
 	//! Whether any table was protected when the current query began. CanRequestRebind carries no
 	//! context to look it up with, and QueryBegin runs before anything is planned.
 	bool protecting_anything = false;
-	//! Whether the current query has anything for enforcement to refuse running unoptimized for:
-	//! either a protected table, or a policy log that is reachable regardless of whether this
-	//! connection may bypass it. Distinct from protecting_anything because the log is enforced for
-	//! every connection - see RLSPolicyStore::HasReachablePolicyLog - while protecting_anything is
-	//! specifically about tables and already accounts for bypass.
-	bool enforcement_required = false;
 	//! Whether this connection may bypass, as answered once at QueryBegin for the query in progress.
 	//! Cached rather than asked again on every call, because TryGetEnabledState is called once per
 	//! scan and per write operator instead of once per plan, and RLSBypassFromSetting does a
@@ -119,6 +119,9 @@ private:
 	//! warns that swapping the check pointer under a running query gives that query whichever answer
 	//! it happened to read, and asking once at the start is what makes that true of this state too.
 	bool may_bypass = false;
+	//! Whether some attached database's log could not be read when the current query began. Lets
+	//! TryGetEnabledState skip asking the store which one on every scan of a healthy instance.
+	bool log_unreadable = false;
 	//! Whether the enforcement pass ran for the plan being prepared. Reset at the start of every
 	//! query.
 	bool enforcement_ran = false;

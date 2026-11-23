@@ -48,7 +48,8 @@ bool RLSBypassCheckIsDefault(ClientContext &context) {
 }
 
 bool RLSMayBypass(ClientContext &context) {
-	return RLSPolicyStore::Get(context).GetBypassCheck()(context);
+	auto check = RLSPolicyStore::Get(context).GetBypassCheck();
+	return check ? check(context) : RLSBypassFromSetting(context);
 }
 
 void RLSForgetSessionBypassSetting(ClientContext &context) {

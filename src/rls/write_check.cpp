@@ -5,7 +5,6 @@
 #include "duckdb/common/unordered_set.hpp"
 #include "duckdb/parser/statement/insert_statement.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
-#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
@@ -217,19 +216,18 @@ static void RewireOntoNewRow(unique_ptr<Expression> &expr, const vector<idx_t> &
 static unique_ptr<Expression> BuildCheckPredicate(ClientContext &context, const RLSTableState &state,
                                                   RLSCommand command, TableCatalogEntry &table,
                                                   const NewRowLayout &layout) {
-	return CombineRLSPolicies<unique_ptr<Expression>>(
+	return CombineRLSExpressions(
 	    state, command,
 	    [&](const RLSPolicy &policy) -> unique_ptr<Expression> {
 		    // PostgreSQL falls back to the USING expression when a policy declares no WITH CHECK,
 		    // so that a policy cannot be used to write rows it would then hide. A subquery in
 		    // either one never reaches here - CheckNeedsSubplan routes the whole predicate to the
 		    // binder instead.
-		    auto &expression = policy.check_expr.empty() ? policy.using_expr : policy.check_expr;
+		    auto &expression = policy.CheckExpression();
 		    auto bound = BindRLSExpression(context, expression, table.name.GetIdentifierName(), table.GetColumns());
 		    RewireOntoNewRow(bound.expression, bound.referenced_columns, layout, table, policy.name);
 		    return std::move(bound.expression);
-	    },
-	    RLSCombineWith, make_uniq<BoundConstantExpression>(Value::BOOLEAN(false)));
+	    });
 }
 
 //! For an UPDATE, the rows that reach the write have already passed the read filter, which was
@@ -274,7 +272,7 @@ static unordered_set<idx_t> ColumnsTheChecksRead(ClientContext &context, const R
 		if (!policy.AppliesTo(command)) {
 			continue;
 		}
-		auto &expression = policy.check_expr.empty() ? policy.using_expr : policy.check_expr;
+		auto &expression = policy.CheckExpression();
 		auto bound = BindRLSExpression(context, expression, table.name.GetIdentifierName(), table.GetColumns(), true);
 		for (auto column : bound.referenced_columns) {
 			checked.insert(column);

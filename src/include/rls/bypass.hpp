@@ -39,7 +39,7 @@ bool RLSBypassFromSetting(ClientContext &context);
 void RLSSetBypassCheck(DatabaseInstance &db, rls_bypass_check_t check);
 
 //! Whether this database still answers with the default check rather than one installed by the
-//! embedder. Recorded when the check is installed rather than derived by comparing function
+//! embedder. Answered by whether a check was installed at all, never by comparing function
 //! pointers: identical-code folding (--icf=all, /OPT:ICF) is allowed to give two distinct functions
 //! the same address, so an embedder's check that happened to compile to the same instructions as
 //! RLSBypassFromSetting could otherwise read back as "no check installed".

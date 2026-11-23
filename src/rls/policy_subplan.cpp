@@ -16,12 +16,7 @@ namespace duckdb {
 //! permissive policies OR-ed, restrictive ones AND-ed on top, and a constant FALSE when nothing
 //! grants access to the command.
 static string RenderCommandPredicate(const RLSTableState &state, RLSCommand command) {
-	return CombineRLSPolicies<string>(
-	    state, command, [&](const RLSPolicy &policy) { return "(" + policy.using_expr + ")"; },
-	    [](string left, string right, ExpressionType conjunction) {
-		    return "(" + left + (conjunction == ExpressionType::CONJUNCTION_AND ? " AND " : " OR ") + right + ")";
-	    },
-	    string("false"));
+	return CombineRLSSQL(state, command, [&](const RLSPolicy &policy) { return "(" + policy.using_expr + ")"; });
 }
 
 //! Each command's policies are combined on their own and the results AND-ed, matching the

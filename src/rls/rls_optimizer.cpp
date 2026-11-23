@@ -4,18 +4,18 @@
 #include "duckdb/optimizer/optimizer.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
-#include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression_iterator.hpp"
 #include "duckdb/planner/logical_operator.hpp"
 #include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_delete.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/operator/logical_create.hpp"
+#include "duckdb/planner/operator/logical_create_index.hpp"
 #include "duckdb/planner/operator/logical_create_table.hpp"
 #include "duckdb/planner/operator/logical_alter.hpp"
 #include "duckdb/planner/operator/logical_drop.hpp"
 #include "duckdb/planner/operator/logical_merge_into.hpp"
 #include "duckdb/common/enum_util.hpp"
-#include "duckdb/common/string_util.hpp"
 #include "duckdb/common/unordered_set.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_update.hpp"
@@ -78,7 +78,7 @@ static void RewireOntoScan(Expression &expr, TableIndex scan_table_index, const 
 static unique_ptr<Expression> BuildCommandPredicate(ClientContext &context, const RLSTableState &state,
                                                     RLSCommand command, LogicalGet &get, TableCatalogEntry &table,
                                                     const string &table_alias, TableIndex scan_table_index) {
-	return CombineRLSPolicies<unique_ptr<Expression>>(
+	return CombineRLSExpressions(
 	    state, command,
 	    [&](const RLSPolicy &policy) -> unique_ptr<Expression> {
 		    // Deliberately not guarded by try/catch: a policy that no longer binds - because a
@@ -88,8 +88,7 @@ static unique_ptr<Expression> BuildCommandPredicate(ClientContext &context, cons
 		    auto mapping = EnsureColumnsProjected(get, bound.referenced_columns);
 		    RewireOntoScan(*bound.expression, scan_table_index, mapping);
 		    return std::move(bound.expression);
-	    },
-	    RLSCombineWith, make_uniq<BoundConstantExpression>(Value::BOOLEAN(false)));
+	    });
 }
 
 //! A scan can be governed by more than one command's policies at once: the rows an UPDATE or
@@ -164,6 +163,10 @@ static bool NeedsSubplan(const RLSTableState &state, const vector<RLSCommand> &c
 //! filtered again, which would not terminate, and so that each scan is filtered for the command
 //! that actually reaches it.
 struct RLSPlanState {
+	explicit RLSPlanState(RLSTransactionState &transaction) : transaction(transaction) {
+	}
+	//! The connection's state, fetched once for the whole walk rather than at every node.
+	RLSTransactionState &transaction;
 	//! Set while descending into an UPDATE or DELETE: the table being written and the command
 	//! governing it. Every other table in the plan is only read from.
 	bool has_write_target = false;
@@ -223,10 +226,10 @@ static bool IsUnhandledWriteOperator(LogicalOperatorType type) {
 //! The parser also plans INSERT ... ON CONFLICT DO UPDATE as one of these. Neither can be
 //! enforced, so neither is allowed to run against a protected table - but a merge into a table
 //! with no policies is an ordinary statement, and its reads are filtered like any other.
-static void RefuseMergeIntoProtectedTable(OptimizerExtensionInput &input, LogicalMergeInto &merge) {
+static void RefuseMergeIntoProtectedTable(OptimizerExtensionInput &input, RLSTransactionState &transaction,
+                                          LogicalMergeInto &merge) {
 	RLSTableState state;
-	if (!RLSTransactionState::Get(input.context)
-	         .TryGetEnabledState(input.context, RLSTableKeyFor(merge.table), state)) {
+	if (!transaction.TryGetEnabledState(input.context, RLSTableKeyFor(merge.table), state)) {
 		return;
 	}
 	throw NotImplementedException(
@@ -236,26 +239,47 @@ static void RefuseMergeIntoProtectedTable(OptimizerExtensionInput &input, Logica
 	    merge.table.name.GetIdentifierName());
 }
 
+//! The schema a CREATE plan puts its entry in, or nothing for a plan that creates no catalog entry.
+static optional_ptr<const Identifier> CreatedInSchema(LogicalOperator &plan) {
+	switch (plan.type) {
+	case LogicalOperatorType::LOGICAL_CREATE_TABLE:
+		return &plan.Cast<LogicalCreateTable>().schema.name;
+	case LogicalOperatorType::LOGICAL_CREATE_INDEX:
+		return &plan.Cast<LogicalCreateIndex>().table.ParentSchema().name;
+	case LogicalOperatorType::LOGICAL_CREATE_SCHEMA:
+	case LogicalOperatorType::LOGICAL_CREATE_VIEW:
+	case LogicalOperatorType::LOGICAL_CREATE_SEQUENCE:
+	case LogicalOperatorType::LOGICAL_CREATE_MACRO:
+	case LogicalOperatorType::LOGICAL_CREATE_TYPE:
+	case LogicalOperatorType::LOGICAL_CREATE_TRIGGER: {
+		// A schema carries its own name in the Schema() slot and is bound with no parent schema.
+		auto &create = plan.Cast<LogicalCreate>();
+		return create.schema ? &create.schema->name : &create.info->GetQualifiedName().Schema();
+	}
+	default:
+		return nullptr;
+	}
+}
+
 //! The operation log is an ordinary table in an ordinary schema, which is what lets it be checkpointed
-//! and reopened - and also what would let a query create one in its place before the extension gets
-//! there. A log this build cannot read is refused rather than ignored, so such a table would fail
-//! every query against that database from the next open onwards, and no SQL would undo it. Refusing
-//! to create it is what keeps that out of reach; the extension creates its own through the catalog,
-//! not by planning a statement, so this never stands in its way.
-static void RefuseCreatingThePolicyLog(LogicalCreateTable &create) {
-	auto &base = create.info->Base();
-	RLSTableKey key;
-	key.catalog = create.schema.ParentCatalog().GetName().GetIdentifierName();
-	key.schema = create.schema.name.GetIdentifierName();
-	key.table = base.GetTableName().GetIdentifierName();
-	if (!RLSIsPolicyLog(key)) {
+//! and reopened - and also what would let a query put something in its place before the extension
+//! gets there: a table this build cannot read, which refuses every table of that database from the
+//! next open, or another kind of entry under the log's name, which stops policies being written down.
+//! Nothing in the schema is the user's, so nothing is created in it from SQL; the extension creates
+//! its own through the catalog, not by planning a statement, so this never stands in its way. This
+//! is a second line: the optimizer can be switched off on a database with nothing yet to protect,
+//! which is why reading the log tolerates what it finds there too.
+static void RefuseCreatingInThePolicyLogSchema(LogicalOperator &plan) {
+	auto schema = CreatedInSchema(plan);
+	if (!schema || !RLSIsPolicyLogSchema(schema->GetIdentifierName())) {
 		return;
 	}
 	throw PermissionException(
-	    "'%s.%s' is where row-level security keeps the policies of this database. It is created and "
-	    "written by the extension itself; a table of that name created here would be read as a damaged "
-	    "log and would fail every query against the database from the next time it is opened.",
-	    RLS_LOG_SCHEMA, RLS_LOG_TABLE);
+	    "'%s' is where row-level security keeps the policies of this database. It is created and "
+	    "written by the extension itself, and nothing can be created in it from SQL: a table there under "
+	    "the log's name would be read as a damaged log, and anything else under that name would stop "
+	    "policies on this database from being written down.",
+	    RLS_LOG_SCHEMA);
 }
 
 //! Dropping the log is the one way SQL can stop enforcement without saying so: nothing changes in the
@@ -266,13 +290,10 @@ static void RefuseDroppingThePolicyLog(LogicalDrop &drop) {
 	auto &name = drop.info->GetQualifiedName();
 	bool is_log = false;
 	if (drop.info->type == CatalogType::TABLE_ENTRY) {
-		RLSTableKey key;
-		key.schema = name.Schema().GetIdentifierName();
-		key.table = name.Name().GetIdentifierName();
-		is_log = RLSIsPolicyLog(key);
+		is_log = RLSIsPolicyLog(name.Schema().GetIdentifierName(), name.Name().GetIdentifierName());
 	} else if (drop.info->type == CatalogType::SCHEMA_ENTRY) {
 		for (auto &component : name.Path()) {
-			is_log = is_log || StringUtil::CIEquals(component.GetIdentifierName(), RLS_LOG_SCHEMA);
+			is_log = is_log || RLSIsPolicyLogSchema(component.GetIdentifierName());
 		}
 	}
 	if (!is_log) {
@@ -290,7 +311,7 @@ static void RefuseDroppingThePolicyLog(LogicalDrop &drop) {
 //! something in the schema is refused - there is nothing in there for a user to alter.
 static void RefuseAlteringThePolicyLog(LogicalAlter &alter) {
 	auto &name = alter.info->GetQualifiedName();
-	if (!StringUtil::CIEquals(name.Schema().GetIdentifierName(), RLS_LOG_SCHEMA)) {
+	if (!RLSIsPolicyLogSchema(name.Schema().GetIdentifierName())) {
 		return;
 	}
 	throw PermissionException(
@@ -306,7 +327,7 @@ static void ApplyRLSToQueryPlan(OptimizerExtensionInput &input, unique_ptr<Logic
 		return;
 	}
 
-	auto &transaction_state = RLSTransactionState::Get(input.context);
+	auto &transaction_state = rls_state.transaction;
 	// Refusing an operator like this is a promise that every other write is checked, which is not a
 	// promise this build makes to a connection that may bypass in the first place: such a connection
 	// has no WITH CHECK applied to it on any table, so an unchecked write through an unknown operator
@@ -319,7 +340,7 @@ static void ApplyRLSToQueryPlan(OptimizerExtensionInput &input, unique_ptr<Logic
 		    EnumUtil::ToString(plan->type));
 	}
 	if (plan->type == LogicalOperatorType::LOGICAL_MERGE_INTO) {
-		RefuseMergeIntoProtectedTable(input, plan->Cast<LogicalMergeInto>());
+		RefuseMergeIntoProtectedTable(input, transaction_state, plan->Cast<LogicalMergeInto>());
 	}
 
 	// The command a plan performs is not readable off its root: a RETURNING clause leaves a
@@ -423,16 +444,18 @@ static void RLSOptimizerEntryPoint(OptimizerExtensionInput &input, unique_ptr<Lo
 	}
 	// Unconditional, and ahead of anywhere bypass is answered further down this pass, because this is
 	// not enforcement: a connection allowed to read and write protected tables unfiltered is still
-	// not allowed to put a table where the extension keeps its own state. CREATE TABLE is the root of
+	// not allowed to put anything where the extension keeps its own state. A CREATE is the root of
 	// its plan, so there is nothing to descend into.
-	if (plan->type == LogicalOperatorType::LOGICAL_CREATE_TABLE) {
-		RefuseCreatingThePolicyLog(plan->Cast<LogicalCreateTable>());
-	}
-	if (plan->type == LogicalOperatorType::LOGICAL_DROP) {
+	RefuseCreatingInThePolicyLogSchema(*plan);
+	switch (plan->type) {
+	case LogicalOperatorType::LOGICAL_DROP:
 		RefuseDroppingThePolicyLog(plan->Cast<LogicalDrop>());
-	}
-	if (plan->type == LogicalOperatorType::LOGICAL_ALTER) {
+		break;
+	case LogicalOperatorType::LOGICAL_ALTER:
 		RefuseAlteringThePolicyLog(plan->Cast<LogicalAlter>());
+		break;
+	default:
+		break;
 	}
 	if (IsMaintenancePlan(*plan)) {
 		return;
@@ -452,7 +475,7 @@ static void RLSOptimizerEntryPoint(OptimizerExtensionInput &input, unique_ptr<Lo
 	// The write checks go first: completing the row an update checks means adding columns to the
 	// scan that feeds it, which the read filter is about to wrap behind a projection of its own.
 	ApplyRLSWriteChecks(input, plan);
-	RLSPlanState rls_state;
+	RLSPlanState rls_state(transaction_state);
 	ApplyRLSToQueryPlan(input, plan, rls_state);
 }
 

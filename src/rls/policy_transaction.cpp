@@ -1,5 +1,6 @@
 #include "rls/policy_transaction.hpp"
 
+#include "duckdb/catalog/catalog.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/enums/optimizer_type.hpp"
 #include "duckdb/common/exception.hpp"
@@ -48,6 +49,14 @@ void RLSTransactionState::Push(ClientContext &context, RLSOperation op) {
 	// one comparison once nothing has moved - but Push should not have to trust that QueryBegin ran
 	// first.
 	RLSLoadPersistedPolicies(context, catalog_memo);
+	string unreadable;
+	if (RLSPolicyStore::Get(context).TryGetUnreadableLog(op.key.catalog, unreadable)) {
+		throw InvalidInputException("%s", unreadable);
+	}
+	auto catalog = Catalog::GetCatalogEntry(context, Identifier(op.key.catalog));
+	if (catalog) {
+		op.catalog_oid = catalog->GetOid();
+	}
 
 	if (RLSIsPolicyLog(op.key)) {
 		// Enforcement already reports the log as protected with no policy, so a policy declared on it
@@ -99,7 +108,7 @@ void RLSTransactionState::Push(ClientContext &context, RLSOperation op) {
 	// Written down before it is buffered, inside the caller's transaction, so that the file and the
 	// in-memory store commit and roll back as one. A database that cannot hold a log - in memory, or
 	// attached read-only - is skipped here and reported as unpersisted by rls_tables().
-	RLSPersistOperations(context, {op});
+	RLSPersistOperation(context, op);
 	pending.push_back(std::move(op));
 }
 
@@ -120,6 +129,13 @@ bool RLSTransactionState::TryGetEnabledState(ClientContext &context, const RLSTa
 	// bypassing connection sees every table as unprotected, which the caller then treats exactly as
 	// it would treat a table nobody ever enabled RLS on. Answering it below the RLSIsPolicyLog branch
 	// above, rather than above it, is what keeps the log itself out of reach of bypass.
+	// A database whose log could not be read has policies this build cannot see, so its tables are
+	// refused rather than read unprotected - to a bypassing connection too, since nobody can say what
+	// the log would have granted.
+	string unreadable;
+	if (log_unreadable && RLSPolicyStore::Get(context).TryGetUnreadableLog(key.catalog, unreadable)) {
+		throw InvalidInputException("%s", unreadable);
+	}
 	if (may_bypass) {
 		return false;
 	}
@@ -208,22 +224,28 @@ void RLSTransactionState::RefuseUnenforced(ClientContext &context, bool any_tabl
 
 	auto setting_name =
 	    optimizer_off ? "enable_optimizer" : (extension_off ? "disabled_optimizers" : "the optimizer setting");
-	if (any_table_protected) {
-		throw PermissionException(
-		    "row-level security is applied while the query is optimized, so running without the optimizer would run "
-		    "without it. %s has been reset and the query refused; disable row-level security on every table it "
-		    "protects if the query really has to run unoptimized.",
-		    setting_name);
-	}
-	// No table is protected, so there is nothing the usual advice could name: what is at stake here
-	// is the policy log itself, which every connection is refused unfiltered access to regardless of
-	// what is or is not enabled on any table. There is no ALTER TABLE that turns that off.
+	// With no table protected there is nothing the usual advice could name: what is at stake is the
+	// policy log itself, which every connection is refused unfiltered access to regardless of what is
+	// or is not enabled on any table. There is no ALTER TABLE that turns that off.
+	auto advice = any_table_protected
+	                  ? "; disable row-level security on every table it protects if the query really has to run "
+	                    "unoptimized."
+	                  : ". This database keeps a row-level security policy log, and the log is protected by that "
+	                    "same pass, so there is nothing to disable to let the query run unoptimized.";
 	throw PermissionException(
 	    "row-level security is applied while the query is optimized, so running without the optimizer would run "
-	    "without it. %s has been reset and the query refused. This database keeps a row-level security policy "
-	    "log, and the log is protected by that same pass, so there is nothing to disable to let the query run "
-	    "unoptimized.",
-	    setting_name);
+	    "without it. %s has been reset and the query refused%s",
+	    setting_name, advice);
+}
+
+bool RLSTransactionState::EnforcementRequired(ClientContext &context, RLSPolicyStore &store,
+                                              bool &tables_protected) {
+	tables_protected = AnyTableProtected(context) && !may_bypass;
+	// The log is enforced for every connection, bypassing or not, so it is a reason to refuse an
+	// unoptimized query even when no table is enabled and even when this connection may bypass -
+	// bypass answers "may this connection read protected tables unfiltered", not "does this database
+	// have a log to protect".
+	return tables_protected || store.HasReachablePolicyLog();
 }
 
 void RLSTransactionState::QueryBegin(ClientContext &context) {
@@ -245,6 +267,12 @@ void RLSTransactionState::QueryBegin(ClientContext &context) {
 	// the connection itself can say so. Generation 0 on both sides means a database nobody ever
 	// installed a check on never clears anything, so the ordinary SET rls_bypass path is untouched.
 	auto &store = RLSPolicyStore::Get(context);
+	log_unreadable = store.HasUnreadableLog();
+	// After the reconcile above, which is what notices a rename: changes this transaction has not
+	// committed yet follow it too, so its own queries keep seeing them under the new alias.
+	if (!pending.empty()) {
+		store.UpdateCatalogNames(pending);
+	}
 	auto generation = store.GetBypassCheckGeneration();
 	if (generation != bypass_generation_seen) {
 		bypass_generation_seen = generation;
@@ -257,13 +285,7 @@ void RLSTransactionState::QueryBegin(ClientContext &context) {
 	// answer it happened to read, and caching it here is what makes that true of every caller that
 	// reads may_bypass instead of asking rls/bypass.hpp directly.
 	may_bypass = RLSMayBypass(context);
-	protecting_anything = AnyTableProtected(context) && !may_bypass;
-	// The log is enforced for every connection, bypassing or not, so it is a reason to refuse an
-	// unoptimized query even when no table is enabled and even when this connection may bypass -
-	// bypass answers "may this connection read protected tables unfiltered", not "does this database
-	// have a log to protect".
-	enforcement_required = protecting_anything || RLSPolicyStore::Get(context).HasReachablePolicyLog();
-	if (!enforcement_required) {
+	if (!EnforcementRequired(context, store, protecting_anything)) {
 		return;
 	}
 	bool optimizer_off, extension_off;
@@ -303,8 +325,8 @@ RebindQueryInfo RLSTransactionState::OnFinalizePrepare(ClientContext &context, P
 	// may_bypass is read from the cache rather than asked again: it cannot change mid-query without
 	// this being a different query, so re-deriving it would only repeat a settings lookup for no
 	// different an answer.
-	auto protected_now = AnyTableProtected(context) && !may_bypass;
-	if (!protected_now && !RLSPolicyStore::Get(context).HasReachablePolicyLog()) {
+	bool protected_now;
+	if (!EnforcementRequired(context, RLSPolicyStore::Get(context), protected_now)) {
 		return RebindQueryInfo::DO_NOT_REBIND;
 	}
 	// The plan exists and enforcement never saw it. Between QueryBegin and now, someone switched

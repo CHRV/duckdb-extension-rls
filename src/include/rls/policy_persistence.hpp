@@ -13,13 +13,16 @@ constexpr const char *RLS_LOG_TABLE = "policy_log";
 //! with no policy at all, which is deny-by-default: SQL reads no row of it and writes none. The
 //! extension's own reads and writes go through the storage layer directly and are unaffected.
 bool RLSIsPolicyLog(const RLSTableKey &key);
+bool RLSIsPolicyLog(const string &schema, const string &table);
+//! True when `schema` is the one the operation log lives in.
+bool RLSIsPolicyLogSchema(const string &schema);
 
-//! Appends `operations` to the log of each database they touch, creating schema and table on first
-//! use. Runs inside the caller's transaction, so the persisted copy commits and rolls back with the
-//! in-memory one rather than needing a second commit protocol. A database that cannot hold a log -
+//! Appends `op` to the log of the database it touches, creating schema and table on first use. Runs
+//! inside the caller's transaction, so the persisted copy commits and rolls back with the in-memory
+//! one rather than needing a second commit protocol. A database that cannot hold a log -
 //! in-memory, read-only, or not DuckDB's own storage - is skipped, and RLSDatabasePersists reports
 //! that rather than leaving the caller to guess.
-void RLSPersistOperations(ClientContext &context, const vector<RLSOperation> &operations);
+void RLSPersistOperation(ClientContext &context, const RLSOperation &op);
 
 //! What one connection has already reconciled against the store, so that the walk below is work
 //! only when something has actually moved. Keyed by oid and holding the alias it was last seen

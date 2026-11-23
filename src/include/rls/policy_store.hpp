@@ -4,6 +4,7 @@
 #include "duckdb/common/atomic.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/unordered_map.hpp"
+#include "duckdb/common/unordered_set.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/planner/expression.hpp"
 #include "duckdb/storage/object_cache.hpp"
@@ -35,6 +36,14 @@ struct RLSPolicy {
 
 	bool AppliesTo(RLSCommand current) const {
 		return command == RLSCommand::ALL || command == current;
+	}
+	//! What a row being written has to satisfy. A policy with no WITH CHECK falls back to its USING
+	//! expression, as in PostgreSQL, so that a policy cannot write rows it would then hide.
+	const string &CheckExpression() const {
+		return check_expr.empty() ? using_expr : check_expr;
+	}
+	bool CheckHasSubquery() const {
+		return check_expr.empty() ? has_subquery : check_has_subquery;
 	}
 };
 
@@ -70,6 +79,10 @@ enum class RLSOperationType : uint8_t { ENABLE_TABLE, DISABLE_TABLE, ADD_POLICY,
 struct RLSOperation {
 	RLSOperationType type;
 	RLSTableKey key;
+	//! Oid of the database key.catalog named when the operation was made. The alias can move before
+	//! the operation lands - ALTER DATABASE ... SET ALIAS TO, from any connection - and the oid is
+	//! what lets the store file it under whatever that database is called by then.
+	idx_t catalog_oid = DConstants::INVALID_INDEX;
 	//! Set for ADD_POLICY.
 	RLSPolicy policy;
 	//! Set for DROP_POLICY.
@@ -109,6 +122,10 @@ public:
 
 	//! Commits a batch of operations atomically. Called from RLSTransactionState on COMMIT.
 	void Apply(const vector<RLSOperation> &operations);
+	//! Points each operation's key at the alias the store currently files its database under, so a
+	//! transaction's pending changes follow a rename the same way committed ones do, and drops the
+	//! ones whose database has since been replaced under its alias.
+	void UpdateCatalogNames(vector<RLSOperation> &operations);
 
 	//! Committed state of a table, whether or not RLS is enabled on it. Returns false when the
 	//! table was never registered. Read through RLSTransactionState rather than directly, so that
@@ -126,6 +143,15 @@ public:
 	bool CatalogLoaded(idx_t oid);
 	//! Records that it has, and the sequence number the next appended operation should carry.
 	void MarkCatalogLoaded(idx_t oid, int64_t next_sequence);
+	//! Records that this database's log exists but could not be read, and why. Its tables are then
+	//! refused to every query rather than read unprotected, while queries that touch nothing in it -
+	//! DETACH included - keep working. Cleared by the next successful load.
+	void MarkLogUnreadable(idx_t oid, string reason);
+	//! Whether the database currently attached as `catalog` has a log that could not be read, and if
+	//! so why. Cheap while no log is unreadable, which is the case on every scan of a healthy instance.
+	bool TryGetUnreadableLog(const string &catalog, string &reason);
+	bool HasUnreadableLog() const;
+	bool IsLogUnreadable(idx_t oid);
 	//! Reserves `count` consecutive sequence numbers for operations about to be appended to that
 	//! database's log, and returns the first of them.
 	int64_t ReserveLogSequence(idx_t oid, idx_t count);
@@ -145,10 +171,12 @@ public:
 	//! instance - and read on every query, so it is an atomic rather than something guarded by
 	//! store_lock.
 	void SetBypassCheck(rls_bypass_check_t check);
+	//! The check the embedder installed, or nullptr when none is and the default answers.
 	rls_bypass_check_t GetBypassCheck() const;
-	//! Whether the check currently installed is the default one. Recorded at the point SetBypassCheck
-	//! is called rather than derived later by comparing function pointers - see the comment on
-	//! bypass_check_is_default below for why that comparison cannot be trusted.
+	//! Whether no embedder check is installed. Read off the null pointer rather than by comparing the
+	//! check against &RLSBypassFromSetting: identical-code folding (--icf=all, /OPT:ICF) is allowed to
+	//! give two distinct functions the same address, so an embedder's check that compiled to the same
+	//! instructions could otherwise read back as "no check installed".
 	bool BypassCheckIsDefault() const;
 	//! Bumped every time SetBypassCheck runs, so a connection can tell whether the check it last
 	//! checked against is still the one in force. See bypass_check_generation below and
@@ -181,12 +209,23 @@ private:
 	//! SyncCatalogIdentity can keep the count right after it purges or re-keys entries too, without
 	//! duplicating the walk.
 	void RecomputeEnabledTables();
+	//! The key `operation` belongs under now: its own, with the catalog replaced by the alias its
+	//! database is currently filed under when the store knows it. False when that database has been
+	//! replaced under its alias, so the operation belongs to nothing still attached. Requires
+	//! store_lock.
+	bool CurrentKey(const RLSOperation &operation, RLSTableKey &key) const;
+	//! Removes every entry recorded under `catalog` and returns them. Requires store_lock.
+	vector<pair<RLSTableKey, RLSTableState>> ExtractCatalog(const string &catalog);
 
 	mutex store_lock;
 	unordered_map<RLSTableKey, RLSTableState, RLSTableKeyHash> tables;
 	//! Oid of every attached database whose log has been replayed, mapped to the next sequence
 	//! number for it. Guarded by store_lock, like the policies it is bookkeeping for.
 	unordered_map<idx_t, int64_t> loaded_catalogs;
+	//! Oid of every database whose log could not be read, mapped to why. Guarded by store_lock;
+	//! unreadable_count mirrors its size so the scan path can skip the lock while it is empty.
+	unordered_map<idx_t, string> unreadable_logs;
+	atomic<idx_t> unreadable_count {0};
 	//! Which database each catalog alias currently names, and the alias each database currently
 	//! answers to. `tables` is keyed by the alias, because that is what a query names a table by - but
 	//! an alias is a property of this session, not of the file, and it moves in both directions: a
@@ -196,13 +235,12 @@ private:
 	//! the right ones.
 	unordered_map<string, idx_t> oid_by_catalog_name;
 	unordered_map<idx_t, string> catalog_name_by_oid;
+	//! Oids SyncCatalogIdentity dropped because another database took their alias. An operation
+	//! made against one of them must not land under that alias, which now names someone else.
+	unordered_set<idx_t> replaced_oids;
 	atomic<idx_t> enabled_tables {0};
-	atomic<rls_bypass_check_t> bypass_check {RLSBypassFromSetting};
-	//! Whether bypass_check is the default, recorded rather than derived by comparing it against
-	//! &RLSBypassFromSetting: identical-code folding (--icf=all, /OPT:ICF) is allowed to give two
-	//! distinct functions the same address, so an embedder's check that compiled to the same
-	//! instructions could otherwise read back as "no check installed".
-	atomic<bool> bypass_check_is_default {true};
+	//! nullptr until an embedder installs a check; see BypassCheckIsDefault.
+	atomic<rls_bypass_check_t> bypass_check {nullptr};
 	//! Incremented every time SetBypassCheck runs. A connection compares this against the value it
 	//! last saw to notice that the check has changed - installed, removed or swapped for another -
 	//! since it last asked, which is the signal it uses to forget an rls_bypass value it set for

@@ -3,6 +3,7 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/duck_table_entry.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
+#include "duckdb/common/error_data.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/common/types/data_chunk.hpp"
@@ -93,13 +94,27 @@ static bool OperationFromString(const string &name, RLSOperationType &result) {
 	return true;
 }
 
+bool RLSIsPolicyLogSchema(const string &schema) {
+	return StringUtil::CIEquals(schema, RLS_LOG_SCHEMA);
+}
+
+bool RLSIsPolicyLog(const string &schema, const string &table) {
+	return RLSIsPolicyLogSchema(schema) && StringUtil::CIEquals(table, RLS_LOG_TABLE);
+}
+
 bool RLSIsPolicyLog(const RLSTableKey &key) {
-	return StringUtil::CIEquals(key.schema, RLS_LOG_SCHEMA) && StringUtil::CIEquals(key.table, RLS_LOG_TABLE);
+	return RLSIsPolicyLog(key.schema, key.table);
 }
 
 //===--------------------------------------------------------------------===//
 // Finding the database a key names
 //===--------------------------------------------------------------------===//
+
+//! Whether this is DuckDB's own storage, backed by a file: the only kind of database a log can be
+//! read from or written to.
+static bool IsDuckFileCatalog(Catalog &catalog) {
+	return catalog.IsDuckCatalog() && !catalog.InMemory();
+}
 
 //! The catalog that can hold a log, or nothing. A log is only useful where it will still be there
 //! next time: an in-memory database closes with the process, and a read-only one cannot be written
@@ -110,7 +125,7 @@ static optional_ptr<Catalog> LoggableCatalog(ClientContext &context, const strin
 	if (!catalog) {
 		return nullptr;
 	}
-	if (catalog->GetCatalogType() != "duckdb" || catalog->InMemory()) {
+	if (!IsDuckFileCatalog(*catalog)) {
 		return nullptr;
 	}
 	auto &attached = catalog->GetAttached();
@@ -120,17 +135,36 @@ static optional_ptr<Catalog> LoggableCatalog(ClientContext &context, const strin
 	return catalog;
 }
 
-static optional_ptr<TableCatalogEntry> FindLogTable(ClientContext &context, Catalog &catalog) {
+//! Whatever answers to the log's name. Looked up untyped, because the typed lookup throws when the
+//! name belongs to something other than a table - a view, say - and LoadCatalog runs on every query.
+static optional_ptr<CatalogEntry> FindLogEntry(ClientContext &context, Catalog &catalog) {
 	QualifiedName name(catalog.GetName(), Identifier(RLS_LOG_SCHEMA), Identifier(RLS_LOG_TABLE));
-	return Catalog::GetEntry<TableCatalogEntry>(context, std::move(name), OnEntryNotFound::RETURN_NULL);
+	EntryLookupInfo lookup(CatalogType::TABLE_ENTRY, std::move(name));
+	return Catalog::GetEntry(context, lookup, OnEntryNotFound::RETURN_NULL);
+}
+
+//! The log table, or nothing. Something else under the log's name is not a log: the name is taken
+//! in the table namespace, so no log table can have been there alongside it.
+static optional_ptr<TableCatalogEntry> FindLogTable(ClientContext &context, Catalog &catalog) {
+	auto entry = FindLogEntry(context, catalog);
+	if (!entry || entry->type != CatalogType::TABLE_ENTRY) {
+		return nullptr;
+	}
+	return &entry->Cast<TableCatalogEntry>();
 }
 
 //! Creates schema and table on first use, inside the caller's transaction, so a rolled back
 //! create_policy leaves no trace of either.
 static TableCatalogEntry &GetOrCreateLogTable(ClientContext &context, Catalog &catalog) {
-	auto existing = FindLogTable(context, catalog);
+	auto existing = FindLogEntry(context, catalog);
 	if (existing) {
-		return *existing;
+		if (existing->type != CatalogType::TABLE_ENTRY) {
+			throw PermissionException("'%s.%s' in database '%s' is a %s, not the row-level security policy log, so "
+			                          "policies declared on this database cannot be written down; drop it first",
+			                          RLS_LOG_SCHEMA, RLS_LOG_TABLE, catalog.GetName().GetIdentifierName(),
+			                          StringUtil::Lower(CatalogTypeToString(existing->type)));
+		}
+		return existing->Cast<TableCatalogEntry>();
 	}
 
 	CreateSchemaInfo schema_info;
@@ -177,8 +211,10 @@ static bool BoolOrFalse(const Value &value) {
 //! Reads the whole log through the storage layer rather than by running a query: this is called
 //! from QueryBegin, where the statement that is about to run has not been planned yet and no
 //! second one can be started, and it keeps the read outside the enforcement the log itself is under.
-static vector<pair<int64_t, RLSOperation>> ReadLog(ClientContext &context, Catalog &catalog,
-                                                   TableCatalogEntry &table_entry) {
+//! Returns the operations in replay order, and sets `next_seq` to the first sequence number the log
+//! has not used.
+static vector<RLSOperation> ReadLog(ClientContext &context, Catalog &catalog, TableCatalogEntry &table_entry,
+                                    int64_t &next_seq) {
 	vector<pair<int64_t, RLSOperation>> result;
 	auto &duck_table = table_entry.Cast<DuckTableEntry>();
 	auto &storage = duck_table.GetStorage();
@@ -197,7 +233,6 @@ static vector<pair<int64_t, RLSOperation>> ReadLog(ClientContext &context, Catal
 		    (uint64_t)LOG_COLUMN_COUNT);
 	}
 	vector<StorageIndex> column_ids;
-	vector<LogicalType> types;
 	for (idx_t i = 0; i < LOG_COLUMN_COUNT; i++) {
 		if (duck_table.GetColumn(LogicalIndex(i)).GetType() != expected_types[i]) {
 			throw InvalidInputException(
@@ -206,14 +241,13 @@ static vector<pair<int64_t, RLSOperation>> ReadLog(ClientContext &context, Catal
 			    catalog.GetName().GetIdentifierName(), LOG_COLUMN_NAMES[i]);
 		}
 		column_ids.emplace_back(i);
-		types.push_back(expected_types[i]);
 	}
 
 	TableScanState scan_state;
 	storage.InitializeScan(context, transaction, scan_state, column_ids);
 
 	DataChunk chunk;
-	chunk.Initialize(Allocator::Get(context), types);
+	chunk.Initialize(Allocator::Get(context), expected_types);
 	while (true) {
 		chunk.Reset();
 		storage.Scan(transaction, chunk, scan_state);
@@ -231,6 +265,7 @@ static vector<pair<int64_t, RLSOperation>> ReadLog(ClientContext &context, Catal
 			// attached under, which is a property of the session rather than of the file. A
 			// database attached under another alias carries the same policies.
 			op.key.catalog = catalog.GetName().GetIdentifierName();
+			op.catalog_oid = catalog.GetOid();
 			op.key.schema = chunk.GetValue(LOG_SCHEMA, row).ToString();
 			op.key.table = chunk.GetValue(LOG_TABLE, row).ToString();
 			op.policy_name = StringOrEmpty(chunk.GetValue(LOG_POLICY, row));
@@ -252,7 +287,13 @@ static vector<pair<int64_t, RLSOperation>> ReadLog(ClientContext &context, Catal
 	                 [](const pair<int64_t, RLSOperation> &lhs, const pair<int64_t, RLSOperation> &rhs) {
 		                 return lhs.first < rhs.first;
 	                 });
-	return result;
+	next_seq = result.empty() ? 0 : MaxValue<int64_t>(0, result.back().first + 1);
+	vector<RLSOperation> operations;
+	operations.reserve(result.size());
+	for (auto &entry : result) {
+		operations.push_back(std::move(entry.second));
+	}
+	return operations;
 }
 
 //===--------------------------------------------------------------------===//
@@ -279,13 +320,8 @@ static void LoadCatalog(ClientContext &context, Catalog &catalog) {
 	// never taken back.
 	store.MarkPolicyLogReachable();
 
-	auto entries = ReadLog(context, catalog, *table_entry);
-	vector<RLSOperation> operations;
-	int64_t next_seq = 0;
-	for (auto &entry : entries) {
-		next_seq = MaxValue<int64_t>(next_seq, entry.first + 1);
-		operations.push_back(std::move(entry.second));
-	}
+	int64_t next_seq;
+	auto operations = ReadLog(context, catalog, *table_entry, next_seq);
 	// Replaying a log twice lands on the same state - an ADD replaces by name, a DROP of what is not
 	// there does nothing - so two connections racing on their first query cost a second replay and
 	// nothing else.
@@ -310,12 +346,26 @@ void RLSLoadPersistedPolicies(ClientContext &context, RLSCatalogMemo &memo) {
 		// attached under an alias a file database used to answer to would otherwise inherit that
 		// file's policies, which is the same bug by another route.
 		store.SyncCatalogIdentity(name, oid);
-		if (catalog.GetCatalogType() == "duckdb" && !catalog.InMemory()) {
-			LoadCatalog(context, catalog);
+		// A log that could not be read is not read again: SQL cannot repair it, and every attempt opens
+		// a transaction on the database, which is enough to make DETACH - the way out - refuse.
+		if (IsDuckFileCatalog(catalog) && !store.IsLogUnreadable(oid)) {
+			try {
+				LoadCatalog(context, catalog);
+			} catch (std::exception &ex) {
+				// Only what the log holds counts against the database; running out of memory or an I/O
+				// error while reading it fails this query and is retried by the next one.
+				ErrorData error(ex);
+				auto type = error.Type();
+				if (type != ExceptionType::INVALID_INPUT && type != ExceptionType::CONVERSION &&
+				    type != ExceptionType::BINDER && type != ExceptionType::CATALOG) {
+					throw;
+				}
+				// A damaged log is refused, not ignored - but only for the tables it protects, which
+				// TryGetEnabledState refuses from here on. Thrown from here instead it would fail every
+				// query on every database, DETACH included.
+				store.MarkLogUnreadable(oid, error.RawMessage());
+			}
 		}
-		// Memoised after LoadCatalog, not before: a database whose log throws - a damaged log is
-		// refused, not ignored - has to be retried on the next query rather than being marked resolved
-		// and silently skipped forever.
 		memo.resolved[oid] = name;
 	}
 }
@@ -328,7 +378,7 @@ bool RLSDatabasePersists(ClientContext &context, const string &catalog) {
 	return LoggableCatalog(context, catalog) != nullptr;
 }
 
-static void AppendOperations(ClientContext &context, Catalog &catalog, const vector<const RLSOperation *> &operations) {
+static void AppendOperation(ClientContext &context, Catalog &catalog, const RLSOperation &op) {
 	// The log has to be read before it is written, or a fresh connection would stamp sequence
 	// numbers that collide with the ones already in the file. LoadCatalog is a no-op after the first
 	// call, which is the usual case: QueryBegin has already run it for every attached database.
@@ -346,29 +396,26 @@ static void AppendOperations(ClientContext &context, Catalog &catalog, const vec
 	// The log now exists in this database, whether it was already there or just created here, so
 	// this instance has something to enforce from this point on regardless of what happens to any
 	// table's policies later - see the comment on policy_log_reachable.
-	RLSPolicyStore::Get(context).MarkPolicyLogReachable();
+	auto &store = RLSPolicyStore::Get(context);
+	store.MarkPolicyLogReachable();
 	auto &duck_table = table_entry.Cast<DuckTableEntry>();
-	auto seq = RLSPolicyStore::Get(context).ReserveLogSequence(catalog.GetOid(), operations.size());
+	auto seq = store.ReserveLogSequence(catalog.GetOid(), 1);
 
 	DataChunk chunk;
-	auto types = LogColumnTypes();
-	chunk.Initialize(Allocator::Get(context), types);
-	for (idx_t i = 0; i < operations.size(); i++) {
-		auto &op = *operations[i];
-		chunk.SetValue(LOG_SEQ, i, Value::BIGINT(seq + NumericCast<int64_t>(i)));
-		chunk.SetValue(LOG_OPERATION, i, Value(OperationToString(op.type)));
-		chunk.SetValue(LOG_SCHEMA, i, Value(op.key.schema));
-		chunk.SetValue(LOG_TABLE, i, Value(op.key.table));
-		chunk.SetValue(LOG_POLICY, i,
-		               OptionalString(op.type == RLSOperationType::DROP_POLICY ? op.policy_name : op.policy.name));
-		chunk.SetValue(LOG_USING, i, OptionalString(op.policy.using_expr));
-		chunk.SetValue(LOG_CHECK, i, OptionalString(op.policy.check_expr));
-		chunk.SetValue(LOG_PERMISSIVE, i, Value::BOOLEAN(op.policy.permissive));
-		chunk.SetValue(LOG_COMMAND, i, Value(RLSCommandToString(op.policy.command)));
-		chunk.SetValue(LOG_HAS_SUBQUERY, i, Value::BOOLEAN(op.policy.has_subquery));
-		chunk.SetValue(LOG_CHECK_HAS_SUBQUERY, i, Value::BOOLEAN(op.policy.check_has_subquery));
-	}
-	chunk.SetCardinality(operations.size());
+	chunk.Initialize(Allocator::Get(context), LogColumnTypes());
+	chunk.SetValue(LOG_SEQ, 0, Value::BIGINT(seq));
+	chunk.SetValue(LOG_OPERATION, 0, Value(OperationToString(op.type)));
+	chunk.SetValue(LOG_SCHEMA, 0, Value(op.key.schema));
+	chunk.SetValue(LOG_TABLE, 0, Value(op.key.table));
+	chunk.SetValue(LOG_POLICY, 0,
+	               OptionalString(op.type == RLSOperationType::DROP_POLICY ? op.policy_name : op.policy.name));
+	chunk.SetValue(LOG_USING, 0, OptionalString(op.policy.using_expr));
+	chunk.SetValue(LOG_CHECK, 0, OptionalString(op.policy.check_expr));
+	chunk.SetValue(LOG_PERMISSIVE, 0, Value::BOOLEAN(op.policy.permissive));
+	chunk.SetValue(LOG_COMMAND, 0, Value(RLSCommandToString(op.policy.command)));
+	chunk.SetValue(LOG_HAS_SUBQUERY, 0, Value::BOOLEAN(op.policy.has_subquery));
+	chunk.SetValue(LOG_CHECK_HAS_SUBQUERY, 0, Value::BOOLEAN(op.policy.check_has_subquery));
+	chunk.SetCardinality(1);
 
 	// Straight into the transaction's local storage: the append becomes visible when the surrounding
 	// transaction commits and disappears when it rolls back, which is the same rule the in-memory
@@ -377,28 +424,12 @@ static void AppendOperations(ClientContext &context, Catalog &catalog, const vec
 	duck_table.GetStorage().LocalAppend(duck_table, context, chunk, no_constraints);
 }
 
-void RLSPersistOperations(ClientContext &context, const vector<RLSOperation> &operations) {
-	// Grouped by database so that a transaction touching two of them writes one batch to each, and
-	// so that a database with no log yet only grows one when something is actually declared on it.
-	vector<string> catalog_order;
-	unordered_map<string, vector<const RLSOperation *>> by_catalog;
-	for (auto &op : operations) {
-		auto entry = by_catalog.find(op.key.catalog);
-		if (entry == by_catalog.end()) {
-			catalog_order.push_back(op.key.catalog);
-			by_catalog[op.key.catalog] = {&op};
-		} else {
-			entry->second.push_back(&op);
-		}
+void RLSPersistOperation(ClientContext &context, const RLSOperation &op) {
+	auto catalog = LoggableCatalog(context, op.key.catalog);
+	if (!catalog) {
+		return;
 	}
-
-	for (auto &catalog_name : catalog_order) {
-		auto catalog = LoggableCatalog(context, catalog_name);
-		if (!catalog) {
-			continue;
-		}
-		AppendOperations(context, *catalog, by_catalog[catalog_name]);
-	}
+	AppendOperation(context, *catalog, op);
 }
 
 } // namespace duckdb

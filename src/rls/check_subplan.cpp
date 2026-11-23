@@ -23,7 +23,7 @@ bool CheckNeedsSubplan(const RLSTableState &state, RLSCommand command) {
 		if (!policy.AppliesTo(command)) {
 			continue;
 		}
-		if (policy.check_expr.empty() ? policy.has_subquery : policy.check_has_subquery) {
+		if (policy.CheckHasSubquery()) {
 			return true;
 		}
 	}
@@ -35,16 +35,8 @@ bool CheckNeedsSubplan(const RLSTableState &state, RLSCommand command) {
 //! policy applies to the command. A policy with no WITH CHECK falls back to its USING expression,
 //! as in PostgreSQL, so that a policy cannot write rows it would then hide.
 static string RenderCheckPredicate(const RLSTableState &state, RLSCommand command) {
-	return CombineRLSPolicies<string>(
-	    state, command,
-	    [&](const RLSPolicy &policy) {
-		    auto &expression = policy.check_expr.empty() ? policy.using_expr : policy.check_expr;
-		    return "(" + expression + ")";
-	    },
-	    [](string left, string right, ExpressionType conjunction) {
-		    return "(" + left + (conjunction == ExpressionType::CONJUNCTION_AND ? " AND " : " OR ") + right + ")";
-	    },
-	    string("false"));
+	return CombineRLSSQL(state, command,
+	                     [&](const RLSPolicy &policy) { return "(" + policy.CheckExpression() + ")"; });
 }
 
 //! The slot holding the scan of the table the check was bound against, so it can be swapped out.

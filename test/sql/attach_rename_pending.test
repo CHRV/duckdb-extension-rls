@@ -1,0 +1,218 @@
+# name: test/sql/attach_rename_pending.test
+# description: Policy changes not yet committed follow a database that is renamed before they land
+# group: [rls]
+
+require rls
+
+# Renamed by the same connection, inside the transaction that declares the policy.
+statement ok
+ATTACH '{TEST_DIR}/rename_pending_same.db' AS a;
+
+statement ok
+CREATE TABLE a.main.t (id INTEGER, owner VARCHAR);
+
+statement ok
+INSERT INTO a.main.t VALUES (1, 'alice'), (2, 'bob');
+
+statement ok
+BEGIN;
+
+statement ok
+CALL enable_rls('a.main.t');
+
+statement ok
+CALL create_policy('own', 'a.main.t', 'owner = ''alice''');
+
+statement ok
+ALTER DATABASE a SET ALIAS TO b;
+
+query I
+SELECT count(*) FROM b.main.t;
+----
+1
+
+statement ok
+COMMIT;
+
+query I
+SELECT count(*) FROM b.main.t;
+----
+1
+
+query III
+SELECT database_name, table_name, rls_enabled FROM rls_tables() WHERE table_name = 't' AND database_name IN ('a', 'b');
+----
+b	t	true
+
+statement ok
+DETACH b;
+
+# Renamed by another connection while the declaring transaction is still open: once it commits, the
+# table is filtered for everyone under the new alias.
+statement ok
+ATTACH '{TEST_DIR}/rename_pending_other.db' AS c;
+
+statement ok
+CREATE TABLE c.main.t (id INTEGER, owner VARCHAR);
+
+statement ok
+INSERT INTO c.main.t VALUES (1, 'alice'), (2, 'bob');
+
+statement ok author
+BEGIN;
+
+statement ok author
+CALL enable_rls('c.main.t');
+
+statement ok author
+CALL create_policy('own', 'c.main.t', 'owner = ''alice''');
+
+statement ok other
+ALTER DATABASE c SET ALIAS TO d;
+
+statement ok author
+COMMIT;
+
+query I reader
+SELECT count(*) FROM d.main.t;
+----
+1
+
+statement ok
+DETACH d;
+
+# An in-memory database has no log to fall back on, so the policy has to land under the new alias
+# the first time.
+statement ok
+ATTACH ':memory:' AS m;
+
+statement ok
+CREATE TABLE m.main.t (id INTEGER, owner VARCHAR);
+
+statement ok
+INSERT INTO m.main.t VALUES (1, 'alice'), (2, 'bob');
+
+statement ok author
+BEGIN;
+
+statement ok author
+CALL enable_rls('m.main.t');
+
+statement ok author
+CALL create_policy('own', 'm.main.t', 'owner = ''alice''');
+
+statement ok other
+ALTER DATABASE m SET ALIAS TO n;
+
+statement ok author
+COMMIT;
+
+query I reader
+SELECT count(*) FROM n.main.t;
+----
+1
+
+# A rename followed by a rollback leaves nothing behind under either alias.
+statement ok
+ATTACH '{TEST_DIR}/rename_pending_rollback.db' AS e;
+
+statement ok
+CREATE TABLE e.main.t (id INTEGER, owner VARCHAR);
+
+statement ok
+INSERT INTO e.main.t VALUES (1, 'alice'), (2, 'bob');
+
+statement ok
+BEGIN;
+
+statement ok
+CALL enable_rls('e.main.t');
+
+statement ok
+ALTER DATABASE e SET ALIAS TO f;
+
+statement ok
+ROLLBACK;
+
+query I
+SELECT count(*) FROM rls_tables() WHERE database_name IN ('e', 'f');
+----
+0
+
+# A temporary table is not tracked by database oid, and keeps working under the alias it has.
+statement ok
+CREATE TEMP TABLE tt (id INTEGER, owner VARCHAR);
+
+statement ok
+INSERT INTO tt VALUES (1, 'alice'), (2, 'bob');
+
+statement ok
+BEGIN;
+
+statement ok
+CALL enable_rls('temp.main.tt');
+
+statement ok
+CALL create_policy('own', 'temp.main.tt', 'owner = ''alice''');
+
+statement ok
+COMMIT;
+
+query I
+SELECT count(*) FROM tt;
+----
+1
+
+# A pending change whose database is detached and replaced under the same alias by another connection
+# belongs to nothing still attached, and must not land on the newcomer's table of the same name.
+statement ok
+ATTACH '{TEST_DIR}/rename_pending_reuse.db' AS g;
+
+statement ok
+CREATE TABLE g.main.t (id INTEGER, owner VARCHAR);
+
+statement ok
+INSERT INTO g.main.t VALUES (1, 'alice'), (2, 'bob');
+
+statement ok
+CALL enable_rls('g.main.t');
+
+statement ok
+CALL create_policy('own', 'g.main.t', 'owner = ''alice''');
+
+statement ok
+DETACH g;
+
+statement ok
+ATTACH ':memory:' AS r;
+
+statement ok
+CREATE TABLE r.main.t (id INTEGER, owner VARCHAR);
+
+statement ok
+CALL enable_rls('r.main.t');
+
+statement ok author
+BEGIN;
+
+statement ok author
+CALL disable_rls('r.main.t');
+
+statement ok other
+DETACH r;
+
+statement ok other
+ATTACH '{TEST_DIR}/rename_pending_reuse.db' AS r;
+
+query I reader
+SELECT count(*) FROM r.main.t;
+----
+1
+
+statement ok author
+COMMIT;
+
+query I reader
+SELECT count(*) FROM r.main.t;
+----
+1

@@ -5,11 +5,16 @@
 
 namespace duckdb {
 
-//! Joins two bound predicates under a conjunction, treating a null one as "nothing to say". Was
-//! written out identically in two translation units before; a fix to the null handling had to be
-//! applied to both with nothing keeping them in step.
+//! Joins two bound predicates under a conjunction, treating a null one as "nothing to say".
 unique_ptr<Expression> RLSCombineWith(unique_ptr<Expression> left, unique_ptr<Expression> right,
                                       ExpressionType conjunction);
+//! The bound predicate no row passes: a constant FALSE.
+unique_ptr<Expression> RLSDenyExpression();
+
+//! The same two for the SQL text the sub-plan path renders: `(left AND right)` or `(left OR right)`,
+//! and `false`.
+string RLSCombineSQL(string left, const string &right, ExpressionType conjunction);
+string RLSDenySQL();
 
 //! The one place the combination rule lives: of the policies that apply to this command, the
 //! permissive ones are OR-ed, the restrictive ones are AND-ed on top, and when no permissive policy
@@ -22,10 +27,11 @@ unique_ptr<Expression> RLSCombineWith(unique_ptr<Expression> left, unique_ptr<Ex
 //! `predicate_for` turns one policy into the caller's kind of predicate, and is called in policy
 //! order - the expression callers rely on that, since theirs also projects the columns the policy
 //! reads onto the scan as a side effect. `combine` joins two of them under CONJUNCTION_AND or
-//! CONJUNCTION_OR. `deny` is what the caller means by "no row passes".
-template <class T, class PREDICATE_FOR, class COMBINE>
+//! CONJUNCTION_OR. `deny` builds what the caller means by "no row passes", and is only called when
+//! that is the answer.
+template <class T, class PREDICATE_FOR, class COMBINE, class DENY>
 T CombineRLSPolicies(const RLSTableState &state, RLSCommand command, PREDICATE_FOR predicate_for, COMBINE combine,
-                     T deny) {
+                     DENY deny) {
 	T permissive {};
 	T restrictive {};
 	bool has_permissive = false;
@@ -50,12 +56,26 @@ T CombineRLSPolicies(const RLSTableState &state, RLSCommand command, PREDICATE_F
 	}
 
 	if (!has_permissive) {
-		return std::move(deny);
+		return deny();
 	}
 	if (!has_restrictive) {
 		return std::move(permissive);
 	}
 	return combine(std::move(permissive), std::move(restrictive), ExpressionType::CONJUNCTION_AND);
+}
+
+//! CombineRLSPolicies for the callers building bound expressions.
+template <class PREDICATE_FOR>
+unique_ptr<Expression> CombineRLSExpressions(const RLSTableState &state, RLSCommand command,
+                                             PREDICATE_FOR predicate_for) {
+	return CombineRLSPolicies<unique_ptr<Expression>>(state, command, predicate_for, RLSCombineWith,
+	                                                  RLSDenyExpression);
+}
+
+//! CombineRLSPolicies for the callers rendering SQL text.
+template <class PREDICATE_FOR>
+string CombineRLSSQL(const RLSTableState &state, RLSCommand command, PREDICATE_FOR predicate_for) {
+	return CombineRLSPolicies<string>(state, command, predicate_for, RLSCombineSQL, RLSDenySQL);
 }
 
 } // namespace duckdb

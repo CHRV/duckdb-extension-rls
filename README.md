@@ -316,13 +316,13 @@ exactly like anyone else. The extension's own reads and appends go through the s
 never meet enforcement, which is what lets it maintain the log in the first place.
 
 Deny-by-default already covers every row of the log, for every connection. It does not cover the
-catalog, so four more statements are refused outright, also including a connection that may bypass -
+catalog, so these statements are refused outright, also including a connection that may bypass -
 reading and writing protected tables unfiltered, the log's own rows included, is not the same
 authority as removing the place the policies are kept:
 
 | Refused | Because |
 | --- | --- |
-| `CREATE TABLE __rls.policy_log ...` | A table this build cannot read where the log goes fails **every** query against that database from the next open, and no SQL would undo it |
+| `CREATE` anything in `__rls` | A table this build cannot read where the log goes refuses every table of that database from the next open, and no SQL would undo it; anything else under the log's name stops policies on that database being written down |
 | `DROP TABLE __rls.policy_log` | Leaves every table in the database unprotected at the next open |
 | `DROP SCHEMA __rls` | The same, by another name |
 | `ALTER` anything in `__rls` | Renaming the log, or taking a column off it, does what dropping it does |
@@ -333,6 +333,13 @@ the policies are in memory - so nothing would look wrong until the database was 
 these do not. This is not an authority boundary and does not pretend to be one: anything that can
 send arbitrary SQL can still drop every policy by name. It is the difference between stopping
 enforcement and stopping it silently.
+
+These guards run in the optimizer, and the optimizer can be switched off on an instance that has
+nothing to protect yet, so reading the log does not rely on them. A view or anything else that is
+not a table under the log's name reads as no log at all - no log table can have been there beside
+it - and declaring a policy on that database is refused until it is dropped. A log table this build
+cannot read is refused rather than ignored, but only for the tables of that database, a bypassing
+connection's included: every other query keeps running, and `DETACH` is the way out.
 
 ## What is covered
 
@@ -359,6 +366,8 @@ enforcement and stopping it silently.
 | `persistence.test` | Policies across a reopening, and what may not be done to the log |
 | `persistence_attach.test` | Which databases carry their policies, and which only hold them for the session |
 | `attach_identity.test` | An alias reused for a different database, and a database renamed with `ALTER DATABASE ... SET ALIAS TO` |
+| `attach_rename_pending.test` | Policy changes not yet committed when their database is renamed, from the same connection or another |
+| `policy_log_damage.test` | A view or an unreadable table where the log goes, kept inside that database |
 
 The filter is keyed off the bound catalog entry rather than the scan function name, so index scans
 and scans into attached databases are covered as well.
