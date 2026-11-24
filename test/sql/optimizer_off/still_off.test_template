@@ -1,0 +1,10 @@
+# The included file ran unoptimized throughout, on every connection it opened.
+query I
+SELECT current_setting('enable_optimizer');
+----
+false
+
+query I optimizer_off_check
+SELECT current_setting('enable_optimizer');
+----
+false

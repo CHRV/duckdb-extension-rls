@@ -32,7 +32,7 @@ int main() {
 	// A file, not an in-memory database: the point of the bug is a policy that lives on disk and has
 	// to be replayed on open, which QueryBegin only does when it is actually called.
 	const char *path = "duckdb_unittest_tempdir/rls_first_query_test.db";
-	std::remove(path);
+	RemoveDatabase(path);
 
 	{
 		DuckDB db(path);
@@ -73,7 +73,7 @@ int main() {
 		Check("the connection has RLS state after the loop runs on it", state != nullptr);
 	}
 
-	std::remove(path);
+	RemoveDatabase(path);
 
 	printf("\n%s\n", failures == 0 ? "all checks passed" : "FAILURE");
 	return failures == 0 ? 0 : 1;

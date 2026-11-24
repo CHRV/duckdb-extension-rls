@@ -150,21 +150,18 @@ void RLSPolicyStore::MarkCatalogLoaded(idx_t oid, int64_t next_sequence) {
 	next = MaxValue<int64_t>(next, next_sequence);
 	unreadable_logs.erase(oid);
 	unreadable_count = unreadable_logs.size();
+	UpdateKnownCount();
 }
 
 void RLSPolicyStore::MarkLogUnreadable(idx_t oid, string reason) {
 	lock_guard<mutex> guard(store_lock);
 	unreadable_logs[oid] = std::move(reason);
 	unreadable_count = unreadable_logs.size();
+	UpdateKnownCount();
 }
 
 bool RLSPolicyStore::HasUnreadableLog() const {
 	return unreadable_count > 0;
-}
-
-bool RLSPolicyStore::IsLogUnreadable(idx_t oid) {
-	string reason;
-	return TryGetUnreadableLog(oid, reason);
 }
 
 bool RLSPolicyStore::TryGetUnreadableLog(idx_t oid, string &reason) {
@@ -180,30 +177,68 @@ bool RLSPolicyStore::TryGetUnreadableLog(idx_t oid, string &reason) {
 	return true;
 }
 
-void RLSPolicyStore::ForgetDatabases(const vector<idx_t> &oids) {
-	if (oids.empty()) {
+void RLSPolicyStore::NoteDatabase(idx_t oid) {
+	lock_guard<mutex> guard(store_lock);
+	loaded_catalogs.emplace(oid, 0);
+	UpdateKnownCount();
+}
+
+idx_t RLSPolicyStore::KnownDatabaseCount() const {
+	return known_count;
+}
+
+void RLSPolicyStore::ForgetDetachedDatabases(ClientContext &context) {
+	// The known databases are listed before the attached ones: one attached in between is not on the
+	// first list, so it cannot be taken for one that was detached.
+	vector<idx_t> known;
+	{
+		lock_guard<mutex> guard(store_lock);
+		for (auto &entry : loaded_catalogs) {
+			known.push_back(entry.first);
+		}
+		for (auto &entry : unreadable_logs) {
+			known.push_back(entry.first);
+		}
+	}
+	unordered_set<idx_t> attached;
+	for (auto &database : DatabaseManager::Get(context).GetDatabases(context)) {
+		attached.insert(database->GetCatalog().GetOid());
+	}
+	unordered_set<idx_t> detached;
+	for (auto oid : known) {
+		if (attached.count(oid) == 0) {
+			detached.insert(oid);
+		}
+	}
+	if (detached.empty()) {
 		return;
 	}
-	unordered_set<idx_t> forgotten(oids.begin(), oids.end());
 	lock_guard<mutex> guard(store_lock);
 	for (auto entry = tables.begin(); entry != tables.end();) {
-		if (forgotten.count(entry->first.catalog_oid) > 0) {
+		if (detached.count(entry->first.catalog_oid) > 0) {
 			entry = tables.erase(entry);
 		} else {
 			++entry;
 		}
 	}
-	for (auto oid : oids) {
+	for (auto oid : detached) {
 		loaded_catalogs.erase(oid);
 		unreadable_logs.erase(oid);
 	}
 	unreadable_count = unreadable_logs.size();
+	UpdateKnownCount();
 	RecomputeEnabledTables();
+}
+
+void RLSPolicyStore::UpdateKnownCount() {
+	known_count = loaded_catalogs.size() + unreadable_logs.size();
 }
 
 int64_t RLSPolicyStore::ReserveLogSequence(idx_t oid) {
 	lock_guard<mutex> guard(store_lock);
-	return loaded_catalogs[oid]++;
+	auto sequence = loaded_catalogs[oid]++;
+	UpdateKnownCount();
+	return sequence;
 }
 
 void RLSPolicyStore::SetBypassCheck(rls_bypass_check_t check) {

@@ -27,36 +27,8 @@ static unique_ptr<DuckDB> OpenWithoutRLS(const char *path) {
 	return make_uniq<DuckDB>(path, &config);
 }
 
-//! Whether the statement fails with an error containing `expected`.
-static bool FailsWith(Connection &connection, const string &sql, const char *expected) {
-	auto result = connection.Query(sql);
-	if (!result->HasError()) {
-		printf("    %s\n    -> succeeded\n", sql.c_str());
-		return false;
-	}
-	if (result->GetError().find(expected) == string::npos) {
-		printf("    %s\n    -> %s\n", sql.c_str(), result->GetError().c_str());
-		return false;
-	}
-	return true;
-}
-
-static int64_t Count(Connection &connection, const string &sql) {
-	auto result = connection.Query(sql);
-	if (result->HasError()) {
-		printf("    %s\n    -> %s\n", sql.c_str(), result->GetError().c_str());
-		return -1;
-	}
-	return result->GetValue(0, 0).GetValue<int64_t>();
-}
-
 static string Attach(const char *path, const char *alias) {
 	return string("ATTACH '") + path + "' AS " + alias;
-}
-
-static void RemoveDatabase(const char *path) {
-	std::remove(path);
-	std::remove((string(path) + ".wal").c_str());
 }
 
 int main() {

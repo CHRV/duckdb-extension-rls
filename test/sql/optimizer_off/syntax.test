@@ -7,13 +7,4 @@ SET GLOBAL enable_optimizer = false;
 
 include test/sql/syntax.test
 
-# The included file ran unoptimized throughout, on every connection it opened.
-query I
-SELECT current_setting('enable_optimizer');
-----
-false
-
-query I optimizer_off_check
-SELECT current_setting('enable_optimizer');
-----
-false
+include test/sql/optimizer_off/still_off.test_template

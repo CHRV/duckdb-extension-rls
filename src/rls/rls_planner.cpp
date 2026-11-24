@@ -118,8 +118,8 @@ static void WrapGetWithRLSFilter(PlannerExtensionInput &input, unique_ptr<Logica
                                  const RLSTableState &state, const vector<RLSCommand> &commands,
                                  TableCatalogEntry &table) {
 	auto original_table_index = get.table_index;
-	// A scan projecting nothing, as in count(*), still exposes one binding (LogicalGet::GetColumnBindings).
-	idx_t original_output_size = MaxValue<idx_t>(get.GetColumnIds().size(), 1);
+	// What the rest of the plan reads from the scan: one binding even for a scan projecting nothing.
+	idx_t original_output_size = get.GetColumnBindings().size();
 
 	auto scan_table_index = input.binder.GenerateTableIndex();
 	get.table_index = scan_table_index;
@@ -527,7 +527,7 @@ static void RLSPostBindEntryPoint(PlannerExtensionInput &input, BoundStatement &
 	// unfiltered table scan.
 	// The write checks go first: completing the row an update checks means adding columns to the
 	// scan that feeds it, which the read filter is about to wrap behind a projection of its own.
-	ApplyRLSWriteChecks(input, plan);
+	ApplyRLSWriteChecks(input, transaction_state, plan);
 	RLSPlanState rls_state(transaction_state);
 	ApplyRLSToQueryPlan(input, plan, rls_state);
 }

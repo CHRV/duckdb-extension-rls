@@ -210,10 +210,8 @@ static unique_ptr<Expression> BuildCheckPredicate(ClientContext &context, const 
                                                   RLSCommand command, TableCatalogEntry &table,
                                                   const NewRowLayout &layout) {
 	return CombineRLSExpressions(state, command, [&](const RLSPolicy &policy) -> unique_ptr<Expression> {
-		// PostgreSQL falls back to the USING expression when a policy declares no WITH CHECK,
-		// so that a policy cannot be used to write rows it would then hide. A subquery in
-		// either one never reaches here - CheckNeedsSubplan routes the whole predicate to the
-		// binder instead.
+		// A subquery in the check never reaches here - CheckNeedsSubplan routes the whole
+		// predicate to the binder instead.
 		auto &expression = policy.CheckExpression();
 		auto bound = BindRLSExpression(context, expression, table.name.GetIdentifierName(), table.GetColumns());
 		RewireOntoNewRow(bound.expression, bound.referenced_columns, layout, table, policy.name);
@@ -304,7 +302,8 @@ static void GuardWriteSource(ClientContext &context, LogicalOperator &write, Tab
 	write.children[0] = std::move(filter);
 }
 
-void ApplyRLSWriteChecks(PlannerExtensionInput &input, unique_ptr<LogicalOperator> &plan) {
+void ApplyRLSWriteChecks(PlannerExtensionInput &input, RLSTransactionState &transaction,
+                         unique_ptr<LogicalOperator> &plan) {
 	if (!plan) {
 		return;
 	}
@@ -314,8 +313,7 @@ void ApplyRLSWriteChecks(PlannerExtensionInput &input, unique_ptr<LogicalOperato
 		auto &table = is_insert ? plan->Cast<LogicalInsert>().table : plan->Cast<LogicalUpdate>().table;
 
 		RLSTableState state;
-		if (!plan->children.empty() &&
-		    RLSTransactionState::Get(input.context).TryGetEnabledState(input.context, RLSTableKeyFor(table), state)) {
+		if (!plan->children.empty() && transaction.TryGetEnabledState(input.context, RLSTableKeyFor(table), state)) {
 			// The ON CONFLICT branch updates the conflicting row inside the insert operator, against
 			// the table itself: there is no scan to filter, so the row it overwrites need not have
 			// been visible, and the new row it forms is not the tuple the check was built for. The
@@ -360,7 +358,7 @@ void ApplyRLSWriteChecks(PlannerExtensionInput &input, unique_ptr<LogicalOperato
 	}
 
 	for (auto &child : plan->children) {
-		ApplyRLSWriteChecks(input, child);
+		ApplyRLSWriteChecks(input, transaction, child);
 	}
 }
 

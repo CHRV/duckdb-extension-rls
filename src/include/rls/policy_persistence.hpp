@@ -26,7 +26,8 @@ bool RLSIsPolicyLogSchema(const string &schema);
 void RLSPersistOperation(ClientContext &context, const RLSOperation &op);
 
 //! The databases one connection has already seen loaded, by catalog oid, so that the walk below is
-//! work only when a database has been attached or detached since.
+//! work only when a database has been attached since. An oid is never handed out again, so a
+//! detached database's entry is never consulted again either.
 struct RLSCatalogMemo {
 	unordered_set<idx_t> loaded;
 };
@@ -34,8 +35,7 @@ struct RLSCatalogMemo {
 //! Replays the log of every attached database this instance has not read yet. Called at the start
 //! of every query, before anything asks whether a table is protected, so that policies declared
 //! before the database was last closed are in force for the first statement that touches it. Also
-//! forgets the policies of a database this connection saw attached and that has been detached since:
-//! an oid is never handed out again, so nothing can reach them any more.
+//! forgets the policies of a database that has been detached since.
 void RLSLoadPersistedPolicies(ClientContext &context, RLSCatalogMemo &memo);
 
 //! Whether a policy change on this database is written down. False for an in-memory database, whose

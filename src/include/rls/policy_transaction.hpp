@@ -92,8 +92,8 @@ private:
 	//! may_bypass, so QueryBegin has to have answered it first.
 	bool TablesProtected(ClientContext &context);
 
-	//! Whether any table was protected when the current query began. CanRequestRebind carries no
-	//! context to look it up with, and QueryBegin runs before anything is planned.
+	//! Whether any table was protected when the current query began. Read by
+	//! OnRebindPreparedStatement, which carries no context to look it up with.
 	bool protecting_anything = false;
 	//! Whether OnFinalizePrepare has anything to check: a protected table, or a reachable log, which
 	//! is guarded for every connection, bypassing or not.
@@ -116,7 +116,7 @@ private:
 	//! make up for is the first - which is the only one that can be planned with no state.
 	bool query_begun = false;
 	//! The databases this connection has already seen loaded, passed to RLSLoadPersistedPolicies on
-	//! every QueryBegin so the walk is cheap once nothing has been attached or detached.
+	//! every QueryBegin so the walk is cheap once nothing has been attached.
 	RLSCatalogMemo catalog_memo;
 	//! Whether this transaction currently holds RLSPolicyStore's policy-change lock. Set the first
 	//! time Push takes it, and not reset until ReleasePolicyChange runs on commit or rollback - a

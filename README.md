@@ -262,8 +262,8 @@ its second. It runs once per attached database, and reads through the storage la
 running a query of its own. A database attached later is replayed by the next query after it is
 attached. Replays take turns, so two connections reaching a fresh database at once read its log
 once: a second replay, from a snapshot taken before the first connection dropped a policy, would put
-that policy back. A detached database's policies are forgotten by the next query of a connection
-that saw it attached; its oid is never handed out again, so nothing could reach them.
+that policy back. A detached database's policies are forgotten by the next query; its oid is never
+handed out again, so nothing could reach them.
 
 Policies belong to the file, not to the name it is attached under: the log records the schema and
 table, and the database name comes from wherever the file is attached this time.

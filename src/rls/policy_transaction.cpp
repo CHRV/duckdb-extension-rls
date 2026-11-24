@@ -194,8 +194,8 @@ void RLSTransactionState::QueryBegin(ClientContext &context) {
 	// Ahead of everything else: a database whose policies are still on disk reads as a database with
 	// no policies, and the question below - is anything protected - would answer no. Replaying here
 	// is what puts a reopened database's policies in force for the first statement to touch it. The
-	// memo is this connection's own, so a database this connection has already reconciled costs
-	// nothing here beyond the one comparison, even though the store itself is shared and locked.
+	// memo is this connection's own, so a database this connection has already seen loaded costs one
+	// set lookup here, even though the store itself is shared and locked.
 	RLSLoadPersistedPolicies(context, catalog_memo);
 	enforcement_ran = false;
 	// A check being installed or removed is the moment a value this connection set for itself for

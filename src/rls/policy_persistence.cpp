@@ -117,21 +117,13 @@ static bool IsDuckFileCatalog(Catalog &catalog) {
 	return catalog.IsDuckCatalog() && !catalog.InMemory();
 }
 
-//! The catalog that can hold a log, or nothing. A log is only useful where it will still be there
-//! next time: an in-memory database closes with the process, and a read-only one cannot be written
-//! to at all. Neither is an error - enforcement for the life of the instance is what was asked for
-//! and is what happens - so the caller carries on without a log.
+//! Whether the database can hold a log. A log is only useful where it will still be there next time:
+//! an in-memory database closes with the process, and a read-only one cannot be written to at all.
+//! Neither is an error - enforcement for the life of the instance is what was asked for and is what
+//! happens - so a policy change there is simply not written down.
 bool RLSDatabasePersists(AttachedDatabase &attached) {
 	return IsDuckFileCatalog(attached.GetCatalog()) && !attached.IsReadOnly() && !attached.IsTemporary() &&
 	       !attached.IsSystem();
-}
-
-static shared_ptr<AttachedDatabase> LoggableDatabase(ClientContext &context, idx_t catalog_oid) {
-	auto attached = RLSFindDatabase(context, catalog_oid);
-	if (!attached || !RLSDatabasePersists(*attached)) {
-		return nullptr;
-	}
-	return attached;
 }
 
 //! Whatever answers to the log's name. Looked up untyped, because the typed lookup throws when the
@@ -221,21 +213,31 @@ static bool BoolOrFalse(const Value &value) {
 	return value.IsNull() ? false : BooleanValue::Get(value);
 }
 
-//! Reads the whole log through the storage layer rather than by running a query: this is called
-//! from QueryBegin, where the statement that is about to run has not been planned yet and no
-//! second one can be started, and it keeps the read outside the enforcement the log itself is under.
+//! What the log holds, as opposed to anything else that can go wrong while reading it, says this
+//! build cannot read it. Its own type, so that only this marks a database's log unreadable for good.
+class RLSDamagedLogException : public InvalidInputException {
+public:
+	template <typename... ARGS>
+	RLSDamagedLogException(Catalog &catalog, const string &what, ARGS... params)
+	    : InvalidInputException("the row-level security policy log in database '%s' " + what +
+	                                "; this build cannot read it",
+	                            catalog.GetName().GetIdentifierName(), params...) {
+	}
+};
+
 //! The command of a logged policy. A name this build does not know means the log is damaged, which is
 //! reported as such rather than as the binder error a mistyped create_policy() argument gets.
 static RLSCommand LogCommand(Catalog &catalog, const Value &value) {
 	try {
 		return RLSCommandFromString(value.ToString());
 	} catch (BinderException &) {
-		throw InvalidInputException("the row-level security policy log in database '%s' has a policy for the "
-		                            "unknown command '%s'; this build cannot read it",
-		                            catalog.GetName().GetIdentifierName(), value.ToString());
+		throw RLSDamagedLogException(catalog, "has a policy for the unknown command '%s'", value.ToString());
 	}
 }
 
+//! Reads the whole log through the storage layer rather than by running a query: this is called
+//! from QueryBegin, where the statement that is about to run has not been planned yet and no
+//! second one can be started, and it keeps the read outside the enforcement the log itself is under.
 //! Returns the operations in replay order, and sets `next_seq` to the first sequence number the log
 //! has not used.
 static vector<RLSOperation> ReadLog(ClientContext &context, Catalog &catalog, DuckTransaction &transaction,
@@ -250,19 +252,14 @@ static vector<RLSOperation> ReadLog(ClientContext &context, Catalog &catalog, Du
 	// not a log at all and is refused rather than read past the end of.
 	auto expected_types = LogColumnTypes();
 	if (duck_table.GetColumns().LogicalColumnCount() < LOG_COLUMN_COUNT) {
-		throw InvalidInputException(
-		    "the row-level security policy log in database '%s' has %llu columns where this build expects at least "
-		    "%llu; this build cannot read it",
-		    catalog.GetName().GetIdentifierName(), (uint64_t)duck_table.GetColumns().LogicalColumnCount(),
-		    (uint64_t)LOG_COLUMN_COUNT);
+		throw RLSDamagedLogException(catalog, "has %llu columns where this build expects at least %llu",
+		                             (uint64_t)duck_table.GetColumns().LogicalColumnCount(),
+		                             (uint64_t)LOG_COLUMN_COUNT);
 	}
 	vector<StorageIndex> column_ids;
 	for (idx_t i = 0; i < LOG_COLUMN_COUNT; i++) {
 		if (duck_table.GetColumn(LogicalIndex(i)).GetType() != expected_types[i]) {
-			throw InvalidInputException(
-			    "the row-level security policy log in database '%s' has a column '%s' of an unexpected type; "
-			    "this build cannot read it",
-			    catalog.GetName().GetIdentifierName(), LOG_COLUMN_NAMES[i]);
+			throw RLSDamagedLogException(catalog, "has a column '%s' of an unexpected type", LOG_COLUMN_NAMES[i]);
 		}
 		column_ids.emplace_back(i);
 	}
@@ -285,9 +282,7 @@ static vector<RLSOperation> ReadLog(ClientContext &context, Catalog &catalog, Du
 		for (idx_t row = 0; row < chunk.size(); row++) {
 			auto seq_value = chunk.GetValue(LOG_SEQ, row);
 			if (seq_value.IsNull()) {
-				throw InvalidInputException("the row-level security policy log in database '%s' has a row with no "
-				                            "sequence number; this build cannot read it",
-				                            catalog.GetName().GetIdentifierName());
+				throw RLSDamagedLogException(catalog, "has a row with no sequence number");
 			}
 			auto seq = seq_value.GetValue<int64_t>();
 			last_seq = MaxValue(last_seq, seq);
@@ -385,58 +380,40 @@ static void LoadCatalog(ClientContext &context, Catalog &catalog) {
 	manager.RollbackTransaction(transaction);
 }
 
-//! Drops what the store keeps for the databases this connection saw attached and that are gone now.
-//! Only those: a database missing from this connection's list may simply have been attached since
-//! the list was taken, and forgetting its policies would leave it unprotected.
-static void ForgetDetached(RLSPolicyStore &store, RLSCatalogMemo &memo, const unordered_set<idx_t> &attached) {
-	vector<idx_t> detached;
-	for (auto oid : memo.loaded) {
-		if (attached.count(oid) == 0) {
-			detached.push_back(oid);
-		}
-	}
-	for (auto oid : detached) {
-		memo.loaded.erase(oid);
-	}
-	store.ForgetDatabases(detached);
-}
-
 void RLSLoadPersistedPolicies(ClientContext &context, RLSCatalogMemo &memo) {
 	auto &store = RLSPolicyStore::Get(context);
-	unordered_set<idx_t> attached_oids;
+	idx_t attached_count = 0;
 	for (auto &attached : DatabaseManager::Get(context).GetDatabases(context)) {
 		if (attached->IsSystem() || attached->IsTemporary()) {
 			continue;
 		}
+		attached_count++;
 		auto &catalog = attached->GetCatalog();
 		auto oid = catalog.GetOid();
-		attached_oids.insert(oid);
 		if (memo.loaded.count(oid) > 0) {
 			continue;
 		}
-		// A log that could not be read is not read again: SQL cannot repair it, and DETACH is the way out.
-		if (IsDuckFileCatalog(catalog) && !store.IsLogUnreadable(oid)) {
+		string unreadable;
+		if (!IsDuckFileCatalog(catalog)) {
+			store.NoteDatabase(oid);
+		} else if (!store.TryGetUnreadableLog(oid, unreadable)) {
+			// A log that could not be read is not read again: SQL cannot repair it, and DETACH is the
+			// way out.
 			try {
 				LoadCatalog(context, catalog);
-			} catch (std::exception &ex) {
-				// Only what the log holds counts against the database; running out of memory or an I/O
-				// error while reading it fails this query and is retried by the next one.
-				ErrorData error(ex);
-				auto type = error.Type();
-				if (type != ExceptionType::INVALID_INPUT && type != ExceptionType::CONVERSION) {
-					throw;
-				}
+			} catch (RLSDamagedLogException &ex) {
 				// A damaged log is refused, not ignored - but only for the tables it protects, which
 				// TryGetEnabledState refuses from here on. Thrown from here instead it would fail every
-				// query on every database, DETACH included.
-				store.MarkLogUnreadable(oid, error.RawMessage());
+				// query on every database, DETACH included. Anything else, running out of memory or an
+				// I/O error say, fails this query and is retried by the next one.
+				store.MarkLogUnreadable(oid, ErrorData(ex).RawMessage());
 			}
 		}
 		memo.loaded.insert(oid);
 	}
-	// Every attached database is in the memo by now, so a larger memo holds one that was detached.
-	if (memo.loaded.size() > attached_oids.size()) {
-		ForgetDetached(store, memo, attached_oids);
+	// Every attached database is known to the store by now, so knowing more means one was detached.
+	if (store.KnownDatabaseCount() > attached_count) {
+		store.ForgetDetachedDatabases(context);
 	}
 }
 
@@ -491,8 +468,8 @@ static void AppendOperation(ClientContext &context, Catalog &catalog, const RLSO
 }
 
 void RLSPersistOperation(ClientContext &context, const RLSOperation &op) {
-	auto attached = LoggableDatabase(context, op.key.catalog_oid);
-	if (!attached) {
+	auto attached = RLSFindDatabase(context, op.key.catalog_oid);
+	if (!attached || !RLSDatabasePersists(*attached)) {
 		return;
 	}
 	AppendOperation(context, attached->GetCatalog(), op);

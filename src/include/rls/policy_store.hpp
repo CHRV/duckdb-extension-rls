@@ -137,10 +137,15 @@ public:
 	//! Held for the whole of a replay, so that one database's log is replayed once: a second replay
 	//! from an older snapshot would undo policy changes committed in between.
 	unique_lock<mutex> LockCatalogLoads();
-	//! Forgets everything kept for these databases, which have been detached. An oid is never handed
-	//! out again, so nothing can reach their policies any more, and leaving them would keep
+	//! Records a database that has no log to replay, so that ForgetDetachedDatabases knows of it.
+	void NoteDatabase(idx_t oid);
+	//! How many databases the store keeps anything for. Cheap, so that it can be compared with the
+	//! number attached on every query.
+	idx_t KnownDatabaseCount() const;
+	//! Forgets everything kept for the databases that have been detached. An oid is never handed out
+	//! again, so nothing can reach their policies any more, and leaving them would keep
 	//! HasEnabledTable true with nothing left to protect.
-	void ForgetDatabases(const vector<idx_t> &oids);
+	void ForgetDetachedDatabases(ClientContext &context);
 	//! Records that this database's log exists but could not be read, and why. Its tables are then
 	//! refused to every query rather than read unprotected, while queries that touch nothing in it -
 	//! DETACH included - keep working. Cleared by the next successful load.
@@ -149,7 +154,6 @@ public:
 	//! unreadable, which is the case on every scan of a healthy instance.
 	bool TryGetUnreadableLog(idx_t oid, string &reason);
 	bool HasUnreadableLog() const;
-	bool IsLogUnreadable(idx_t oid);
 	//! Reserves the next sequence number for an operation about to be appended to that database's log.
 	int64_t ReserveLogSequence(idx_t oid);
 
@@ -160,10 +164,8 @@ public:
 	void SetBypassCheck(rls_bypass_check_t check);
 	//! The check the embedder installed, or nullptr when none is and the default answers.
 	rls_bypass_check_t GetBypassCheck() const;
-	//! Whether no embedder check is installed. Read off the null pointer rather than by comparing the
-	//! check against &RLSBypassFromSetting: identical-code folding (--icf=all, /OPT:ICF) is allowed to
-	//! give two distinct functions the same address, so an embedder's check that compiled to the same
-	//! instructions could otherwise read back as "no check installed".
+	//! Whether no embedder check is installed, read off the null pointer: see RLSBypassCheckIsDefault
+	//! in rls/bypass.hpp for why not by comparing function pointers.
 	bool BypassCheckIsDefault() const;
 	//! Bumped every time SetBypassCheck runs, so a connection can tell whether the check it last
 	//! checked against is still the one in force. See bypass_check_generation below and
@@ -194,18 +196,23 @@ private:
 	//! Recomputes enabled_tables from scratch. Requires store_lock to already be held: it walks
 	//! `tables`, which is only ever safe to read under that lock.
 	void RecomputeEnabledTables();
+	//! Refreshes known_count. Requires store_lock to already be held.
+	void UpdateKnownCount();
 
 	mutex store_lock;
 	//! See LockCatalogLoads. Never taken while store_lock is held.
 	mutex load_lock;
 	unordered_map<RLSTableKey, RLSTableState, RLSTableKeyHash> tables;
-	//! Oid of every attached database whose log has been replayed, mapped to the next sequence
-	//! number for it. Guarded by store_lock, like the policies it is bookkeeping for.
+	//! Oid of every attached database whose log has been replayed, or that has none to replay, mapped
+	//! to the next sequence number for it. Guarded by store_lock, like the policies it is bookkeeping
+	//! for.
 	unordered_map<idx_t, int64_t> loaded_catalogs;
 	//! Oid of every database whose log could not be read, mapped to why. Guarded by store_lock;
 	//! unreadable_count mirrors its size so the scan path can skip the lock while it is empty.
 	unordered_map<idx_t, string> unreadable_logs;
 	atomic<idx_t> unreadable_count {0};
+	//! loaded_catalogs plus unreadable_logs, which never share an oid: see KnownDatabaseCount.
+	atomic<idx_t> known_count {0};
 	atomic<idx_t> enabled_tables {0};
 	//! nullptr until an embedder installs a check; see BypassCheckIsDefault.
 	atomic<rls_bypass_check_t> bypass_check {nullptr};

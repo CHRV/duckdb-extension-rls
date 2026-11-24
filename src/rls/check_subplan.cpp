@@ -30,8 +30,7 @@ bool CheckNeedsSubplan(const RLSTableState &state, RLSCommand command) {
 
 //! Renders what the row being written has to satisfy, in the same shape as everywhere else:
 //! permissive checks OR-ed, restrictive ones AND-ed on top, and a constant FALSE when no permissive
-//! policy applies to the command. A policy with no WITH CHECK falls back to its USING expression,
-//! as in PostgreSQL, so that a policy cannot write rows it would then hide.
+//! policy applies to the command, each policy contributing RLSPolicy::CheckExpression.
 static string RenderCheckPredicate(const RLSTableState &state, RLSCommand command) {
 	return CombineRLSSQL(state, command, [&](const RLSPolicy &policy) { return "(" + policy.CheckExpression() + ")"; });
 }
@@ -143,7 +142,6 @@ void GuardWriteSourceWithCheckSubplan(PlannerExtensionInput &input, LogicalOpera
 	// Correlated subqueries are left as dependent joins: Planner::CreatePlan flattens the whole plan
 	// right after this pass, with the row being written already standing in for the table.
 	auto checked = std::move(bound.plan);
-	checked->ResolveOperatorTypes();
 	auto checked_bindings = checked->GetColumnBindings();
 	if (checked_bindings.size() < source_bindings.size() + 1 || checked->types.size() < source_bindings.size() + 1) {
 		throw InternalException("RLS check sub-plan for table '%s' produced %llu columns, expected %llu",
