@@ -380,36 +380,60 @@ static void LoadCatalog(ClientContext &context, Catalog &catalog) {
 	manager.RollbackTransaction(transaction);
 }
 
+//! Brings one database's policies into the store, unless this connection already has.
+static void LoadDatabase(ClientContext &context, AttachedDatabase &attached, RLSCatalogMemo &memo) {
+	auto &catalog = attached.GetCatalog();
+	auto oid = catalog.GetOid();
+	if (memo.loaded.count(oid) > 0) {
+		return;
+	}
+	auto &store = RLSPolicyStore::Get(context);
+	string unreadable;
+	if (!IsDuckFileCatalog(catalog)) {
+		store.NoteDatabase(oid);
+	} else if (!store.TryGetUnreadableLog(oid, unreadable)) {
+		// A log that could not be read is not read again: SQL cannot repair it, and DETACH is the
+		// way out.
+		try {
+			LoadCatalog(context, catalog);
+		} catch (RLSDamagedLogException &ex) {
+			// A damaged log is refused, not ignored - but only for the tables it protects, which
+			// TryGetEnabledState refuses from here on. Thrown from here instead it would fail every
+			// query on every database, DETACH included. Anything else, running out of memory or an
+			// I/O error say, fails this query and is retried by the next one.
+			store.MarkLogUnreadable(oid, ErrorData(ex).RawMessage());
+		}
+	}
+	memo.loaded.insert(oid);
+}
+
+static bool HoldsPolicies(AttachedDatabase &attached) {
+	return !attached.IsSystem() && !attached.IsTemporary();
+}
+
+void RLSLoadDatabase(ClientContext &context, idx_t catalog_oid, RLSCatalogMemo &memo) {
+	if (memo.loaded.count(catalog_oid) > 0) {
+		return;
+	}
+	auto attached = RLSFindDatabase(context, catalog_oid);
+	if (attached && HoldsPolicies(*attached)) {
+		LoadDatabase(context, *attached, memo);
+		return;
+	}
+	// The temporary and system databases have nothing to load: remembered, so that their tables do not
+	// look the database up again on every scan.
+	memo.loaded.insert(catalog_oid);
+}
+
 void RLSLoadPersistedPolicies(ClientContext &context, RLSCatalogMemo &memo) {
 	auto &store = RLSPolicyStore::Get(context);
 	idx_t attached_count = 0;
 	for (auto &attached : DatabaseManager::Get(context).GetDatabases(context)) {
-		if (attached->IsSystem() || attached->IsTemporary()) {
+		if (!HoldsPolicies(*attached)) {
 			continue;
 		}
 		attached_count++;
-		auto &catalog = attached->GetCatalog();
-		auto oid = catalog.GetOid();
-		if (memo.loaded.count(oid) > 0) {
-			continue;
-		}
-		string unreadable;
-		if (!IsDuckFileCatalog(catalog)) {
-			store.NoteDatabase(oid);
-		} else if (!store.TryGetUnreadableLog(oid, unreadable)) {
-			// A log that could not be read is not read again: SQL cannot repair it, and DETACH is the
-			// way out.
-			try {
-				LoadCatalog(context, catalog);
-			} catch (RLSDamagedLogException &ex) {
-				// A damaged log is refused, not ignored - but only for the tables it protects, which
-				// TryGetEnabledState refuses from here on. Thrown from here instead it would fail every
-				// query on every database, DETACH included. Anything else, running out of memory or an
-				// I/O error say, fails this query and is retried by the next one.
-				store.MarkLogUnreadable(oid, ErrorData(ex).RawMessage());
-			}
-		}
-		memo.loaded.insert(oid);
+		LoadDatabase(context, *attached, memo);
 	}
 	// Every attached database is known to the store by now, so knowing more means one was detached.
 	if (store.KnownDatabaseCount() > attached_count) {

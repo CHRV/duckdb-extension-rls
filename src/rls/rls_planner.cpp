@@ -253,28 +253,6 @@ static void RefuseMergeIntoProtectedTable(PlannerExtensionInput &input, RLSTrans
 	    merge.table.name.GetIdentifierName());
 }
 
-//! The schema a CREATE plan puts its entry in, or nothing for a plan that creates no catalog entry.
-static optional_ptr<const Identifier> CreatedInSchema(LogicalOperator &plan) {
-	switch (plan.type) {
-	case LogicalOperatorType::LOGICAL_CREATE_TABLE:
-		return &plan.Cast<LogicalCreateTable>().schema.name;
-	case LogicalOperatorType::LOGICAL_CREATE_INDEX:
-		return &plan.Cast<LogicalCreateIndex>().table.ParentSchema().name;
-	case LogicalOperatorType::LOGICAL_CREATE_SCHEMA:
-	case LogicalOperatorType::LOGICAL_CREATE_VIEW:
-	case LogicalOperatorType::LOGICAL_CREATE_SEQUENCE:
-	case LogicalOperatorType::LOGICAL_CREATE_MACRO:
-	case LogicalOperatorType::LOGICAL_CREATE_TYPE:
-	case LogicalOperatorType::LOGICAL_CREATE_TRIGGER: {
-		// A schema carries its own name in the Schema() slot and is bound with no parent schema.
-		auto &create = plan.Cast<LogicalCreate>();
-		return create.schema ? &create.schema->name : &create.info->GetQualifiedName().Schema();
-	}
-	default:
-		return nullptr;
-	}
-}
-
 //! The operation log is an ordinary table in an ordinary schema, which is what lets it be checkpointed
 //! and reopened - and also what would let a query put something in its place before the extension
 //! gets there: a table this build cannot read, which refuses every table of that database from the
@@ -283,8 +261,32 @@ static optional_ptr<const Identifier> CreatedInSchema(LogicalOperator &plan) {
 //! its own through the catalog, not by planning a statement, so this never stands in its way. Another
 //! build, or DuckDB without the extension, can still write there, which is why reading the log
 //! tolerates what it finds.
+//!
+//! Every operator type is listed, with no default, and a missing one is a compile error: a DuckDB
+//! upgrade that adds a way to create catalog entries fails the build until it is classified here,
+//! rather than letting it create in the log's schema unnoticed. A secret is not schema-scoped.
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic error "-Wswitch"
+#endif
 static bool CreatesInThePolicyLogSchema(LogicalOperator &plan) {
-	if (plan.type == LogicalOperatorType::LOGICAL_COPY_DATABASE) {
+	switch (plan.type) {
+	case LogicalOperatorType::LOGICAL_CREATE_TABLE:
+		return RLSIsPolicyLogSchema(plan.Cast<LogicalCreateTable>().schema.name.GetIdentifierName());
+	case LogicalOperatorType::LOGICAL_CREATE_INDEX:
+		return RLSIsPolicyLogSchema(plan.Cast<LogicalCreateIndex>().table.ParentSchema().name.GetIdentifierName());
+	case LogicalOperatorType::LOGICAL_CREATE_SCHEMA:
+	case LogicalOperatorType::LOGICAL_CREATE_VIEW:
+	case LogicalOperatorType::LOGICAL_CREATE_SEQUENCE:
+	case LogicalOperatorType::LOGICAL_CREATE_MACRO:
+	case LogicalOperatorType::LOGICAL_CREATE_TYPE:
+	case LogicalOperatorType::LOGICAL_CREATE_TRIGGER: {
+		// A schema carries its own name in the Schema() slot and is bound with no parent schema.
+		auto &create = plan.Cast<LogicalCreate>();
+		auto &schema = create.schema ? create.schema->name : create.info->GetQualifiedName().Schema();
+		return RLSIsPolicyLogSchema(schema.GetIdentifierName());
+	}
+	case LogicalOperatorType::LOGICAL_COPY_DATABASE:
 		// COPY FROM DATABASE creates every schema and entry of the source, the source's log included.
 		for (auto &entry : plan.Cast<LogicalCopyDatabase>().info->entries) {
 			if (RLSIsPolicyLogSchema(entry->GetQualifiedName().Schema().GetIdentifierName())) {
@@ -292,10 +294,72 @@ static bool CreatesInThePolicyLogSchema(LogicalOperator &plan) {
 			}
 		}
 		return false;
+	case LogicalOperatorType::LOGICAL_INVALID:
+	case LogicalOperatorType::LOGICAL_PROJECTION:
+	case LogicalOperatorType::LOGICAL_FILTER:
+	case LogicalOperatorType::LOGICAL_AGGREGATE_AND_GROUP_BY:
+	case LogicalOperatorType::LOGICAL_WINDOW:
+	case LogicalOperatorType::LOGICAL_UNNEST:
+	case LogicalOperatorType::LOGICAL_LIMIT:
+	case LogicalOperatorType::LOGICAL_ORDER_BY:
+	case LogicalOperatorType::LOGICAL_TOP_N:
+	case LogicalOperatorType::LOGICAL_COPY_TO_FILE:
+	case LogicalOperatorType::LOGICAL_DISTINCT:
+	case LogicalOperatorType::LOGICAL_SAMPLE:
+	case LogicalOperatorType::LOGICAL_PIVOT:
+	case LogicalOperatorType::LOGICAL_SECURE_VIEW:
+	case LogicalOperatorType::LOGICAL_GET:
+	case LogicalOperatorType::LOGICAL_CHUNK_GET:
+	case LogicalOperatorType::LOGICAL_DELIM_GET:
+	case LogicalOperatorType::LOGICAL_EXPRESSION_GET:
+	case LogicalOperatorType::LOGICAL_DUMMY_SCAN:
+	case LogicalOperatorType::LOGICAL_EMPTY_RESULT:
+	case LogicalOperatorType::LOGICAL_CTE_REF:
+	case LogicalOperatorType::LOGICAL_JOIN:
+	case LogicalOperatorType::LOGICAL_DELIM_JOIN:
+	case LogicalOperatorType::LOGICAL_COMPARISON_JOIN:
+	case LogicalOperatorType::LOGICAL_ANY_JOIN:
+	case LogicalOperatorType::LOGICAL_CROSS_PRODUCT:
+	case LogicalOperatorType::LOGICAL_POSITIONAL_JOIN:
+	case LogicalOperatorType::LOGICAL_ASOF_JOIN:
+	case LogicalOperatorType::LOGICAL_DEPENDENT_JOIN:
+	case LogicalOperatorType::LOGICAL_UNION:
+	case LogicalOperatorType::LOGICAL_EXCEPT:
+	case LogicalOperatorType::LOGICAL_INTERSECT:
+	case LogicalOperatorType::LOGICAL_RECURSIVE_CTE:
+	case LogicalOperatorType::LOGICAL_MATERIALIZED_CTE:
+	case LogicalOperatorType::LOGICAL_INSERT:
+	case LogicalOperatorType::LOGICAL_DELETE:
+	case LogicalOperatorType::LOGICAL_UPDATE:
+	case LogicalOperatorType::LOGICAL_MERGE_INTO:
+	case LogicalOperatorType::LOGICAL_TRIGGER:
+	case LogicalOperatorType::LOGICAL_ALTER:
+	case LogicalOperatorType::LOGICAL_DROP:
+	case LogicalOperatorType::LOGICAL_PRAGMA:
+	case LogicalOperatorType::LOGICAL_TRANSACTION:
+	case LogicalOperatorType::LOGICAL_ATTACH:
+	case LogicalOperatorType::LOGICAL_DETACH:
+	case LogicalOperatorType::LOGICAL_EXPLAIN:
+	case LogicalOperatorType::LOGICAL_PREPARE:
+	case LogicalOperatorType::LOGICAL_EXECUTE:
+	case LogicalOperatorType::LOGICAL_EXPORT:
+	case LogicalOperatorType::LOGICAL_VACUUM:
+	case LogicalOperatorType::LOGICAL_SET:
+	case LogicalOperatorType::LOGICAL_LOAD:
+	case LogicalOperatorType::LOGICAL_RESET:
+	case LogicalOperatorType::LOGICAL_UPDATE_EXTENSIONS:
+	case LogicalOperatorType::LOGICAL_CONNECT:
+	case LogicalOperatorType::LOGICAL_DISCONNECT:
+	case LogicalOperatorType::LOGICAL_EXTERNAL_RESOURCE:
+	case LogicalOperatorType::LOGICAL_CREATE_SECRET:
+	case LogicalOperatorType::LOGICAL_EXTENSION_OPERATOR:
+		return false;
 	}
-	auto schema = CreatedInSchema(plan);
-	return schema && RLSIsPolicyLogSchema(schema->GetIdentifierName());
+	return false;
 }
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 static void RefuseCreatingInThePolicyLogSchema(LogicalOperator &plan) {
 	if (!CreatesInThePolicyLogSchema(plan)) {

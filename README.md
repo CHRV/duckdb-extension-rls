@@ -260,7 +260,8 @@ The replay happens at the start of a query, before anything is planned and befor
 whether any table is protected - so a reopened database is filtered from its first statement, not
 its second. It runs once per attached database, and reads through the storage layer rather than by
 running a query of its own. A database attached later is replayed by the next query after it is
-attached. Replays take turns, so two connections reaching a fresh database at once read its log
+attached, or, when another connection attaches it while a query is being planned, before that
+query reads any of its tables. Replays take turns, so two connections reaching a fresh database at once read its log
 once: a second replay, from a snapshot taken before the first connection dropped a policy, would put
 that policy back. A detached database's policies are forgotten by the next query; its oid is never
 handed out again, so nothing could reach them.
@@ -334,7 +335,9 @@ send arbitrary SQL can still drop every policy by name. It is the difference bet
 enforcement and stopping it silently.
 
 These guards run right after binding, whatever the optimizer settings say, and cover
-`COPY FROM DATABASE`, which would recreate the source's log schema in the target. Another build, or DuckDB
+`COPY FROM DATABASE`, which would recreate the source's log schema in the target. They list every
+DuckDB operator type with no default case, so an upgrade that adds a new way to create catalog
+entries fails to compile until it is classified. Another build, or DuckDB
 without the extension, can still write to the file, so reading the log does not rely on them. A view
 or anything else that is
 not a table under the log's name reads as no log at all - no log table can have been there beside

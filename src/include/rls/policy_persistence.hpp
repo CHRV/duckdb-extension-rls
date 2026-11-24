@@ -37,6 +37,9 @@ struct RLSCatalogMemo {
 //! before the database was last closed are in force for the first statement that touches it. Also
 //! forgets the policies of a database that has been detached since.
 void RLSLoadPersistedPolicies(ClientContext &context, RLSCatalogMemo &memo);
+//! The same for one database, for a table whose database was attached, by another connection, after
+//! the current query began: its policies are read before the table is, not at the next query.
+void RLSLoadDatabase(ClientContext &context, idx_t catalog_oid, RLSCatalogMemo &memo);
 
 //! Whether a policy change on this database is written down. False for an in-memory database, whose
 //! policies outlive nothing anyway, and for one attached read-only, whose policies are forgotten

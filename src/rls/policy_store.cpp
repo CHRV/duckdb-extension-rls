@@ -160,10 +160,6 @@ void RLSPolicyStore::MarkLogUnreadable(idx_t oid, string reason) {
 	UpdateKnownCount();
 }
 
-bool RLSPolicyStore::HasUnreadableLog() const {
-	return unreadable_count > 0;
-}
-
 bool RLSPolicyStore::TryGetUnreadableLog(idx_t oid, string &reason) {
 	if (unreadable_count == 0) {
 		return false;

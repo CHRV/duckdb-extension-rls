@@ -105,9 +105,6 @@ private:
 	//! warns that swapping the check pointer under a running query gives that query whichever answer
 	//! it happened to read, and asking once at the start is what makes that true of this state too.
 	bool may_bypass = false;
-	//! Whether some attached database's log could not be read when the current query began. Lets
-	//! TryGetEnabledState skip asking the store which one on every scan of a healthy instance.
-	bool log_unreadable = false;
 	//! Whether the enforcement pass ran for the plan being prepared. Reset at the start of every
 	//! query.
 	bool enforcement_ran = false;

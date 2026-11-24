@@ -153,7 +153,6 @@ public:
 	//! Whether this database has a log that could not be read, and if so why. Cheap while no log is
 	//! unreadable, which is the case on every scan of a healthy instance.
 	bool TryGetUnreadableLog(idx_t oid, string &reason);
-	bool HasUnreadableLog() const;
 	//! Reserves the next sequence number for an operation about to be appended to that database's log.
 	int64_t ReserveLogSequence(idx_t oid);
 

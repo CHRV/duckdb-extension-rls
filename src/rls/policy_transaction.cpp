@@ -122,11 +122,15 @@ bool RLSTransactionState::TryGetEnabledState(ClientContext &context, const RLSTa
 	// bypassing connection sees every table as unprotected, which the caller then treats exactly as
 	// it would treat a table nobody ever enabled RLS on. Answering it below the RLSIsPolicyLog branch
 	// above, rather than above it, is what keeps the log itself out of reach of bypass.
+	// A database attached by another connection since this query began has not been loaded by
+	// QueryBegin; its policies are read now, before its table is.
+	RLSLoadDatabase(context, key.catalog_oid, catalog_memo);
 	// A database whose log could not be read has policies this build cannot see, so its tables are
 	// refused rather than read unprotected - to a bypassing connection too, since nobody can say what
-	// the log would have granted.
+	// the log would have granted. Asked of the store each time rather than once per query, so that a
+	// log found unreadable since is refused too.
 	string unreadable;
-	if (log_unreadable && RLSPolicyStore::Get(context).TryGetUnreadableLog(key.catalog_oid, unreadable)) {
+	if (RLSPolicyStore::Get(context).TryGetUnreadableLog(key.catalog_oid, unreadable)) {
 		throw InvalidInputException("%s", unreadable);
 	}
 	if (may_bypass) {
@@ -206,7 +210,6 @@ void RLSTransactionState::QueryBegin(ClientContext &context) {
 	// the connection itself can say so. Generation 0 on both sides means a database nobody ever
 	// installed a check on never clears anything, so the ordinary SET rls_bypass path is untouched.
 	auto &store = RLSPolicyStore::Get(context);
-	log_unreadable = store.HasUnreadableLog();
 	auto generation = store.GetBypassCheckGeneration();
 	if (generation != bypass_generation_seen) {
 		bypass_generation_seen = generation;
@@ -221,7 +224,9 @@ void RLSTransactionState::QueryBegin(ClientContext &context) {
 	may_bypass = RLSMayBypass(context);
 	protecting_anything = TablesProtected(context);
 	// OnFinalizePrepare refuses a plan the pass never saw whenever a log is reachable, but DuckDB only
-	// calls it while CanRequestRebind says yes, so that has to count the log as well.
+	// calls it while CanRequestRebind says yes, so that has to count the log as well. The price is
+	// that DuckDB copies every statement first; a statement that cannot be copied, a pre-built
+	// LogicalPlanStatement, is refused - the fail-closed direction.
 	checking_plans = protecting_anything || store.HasReachablePolicyLog();
 }
 
