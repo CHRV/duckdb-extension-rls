@@ -358,7 +358,7 @@ connection's included: every other query keeps running, and `DETACH` is the way 
 | `expressions.test` | What a policy expression may contain |
 | `subqueries.test` | Subqueries in USING and in WITH CHECK, including correlated and nested RLS |
 | `enforcement.test` | RETURNING, MERGE INTO / ON CONFLICT, per-scan commands, optimizer settings, PREPARE |
-| `optimizer_race.test` | Extension optimizers flipped off and on from another connection while protected tables are read |
+| `optimizer_race.test` | The optimizer switched off and on from another connection while protected tables are read |
 | `optimizer_off/*.test` | Seventeen of the files above replayed with the optimizer off for every connection |
 | `bypass.test` | `rls_bypass` at session and global scope, and what it does and does not switch off |
 | `write_visibility.test` | A row the `SELECT` policies hide cannot be updated, deleted or returned |
@@ -408,9 +408,11 @@ Two shapes cannot be enforced and are refused rather than allowed through:
 Policies are applied by a `PlannerExtension` post-bind hook, which `Planner::CreatePlan` calls for
 every statement right after binding it, before the optimizer and whatever the optimizer settings
 say. `PRAGMA disable_optimizer` and `SET disabled_optimizers = 'extension'` therefore change nothing
-about which rows come back. The latter is shared by every connection and can be flipped by any of
-them without privilege, which is why it matters that it plays no part: `optimizer_race.test` flips
-it from one connection while three others read a protected table.
+about which rows come back. `SET GLOBAL enable_optimizer` is shared by every connection and can be
+flipped by any of them without privilege, which is why it matters that it plays no part:
+`optimizer_race.test` flips it from one connection while three others read a protected table. That
+test does not flip `disabled_optimizers` concurrently: DuckDB reads that set without a lock, and
+swapping it under another connection's query is a use-after-free in DuckDB itself, extension or not.
 
 Running before the optimizer also means the plan is in the shape the binder leaves it: correlated
 subqueries are still dependent joins, some subqueries are still expressions holding a plan of their

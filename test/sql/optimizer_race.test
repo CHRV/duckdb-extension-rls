@@ -1,5 +1,5 @@
 # name: test/sql/optimizer_race.test
-# description: Extension optimizers flipped off and on from another connection change no query's rows
+# description: The optimizer switched off and on from another connection changes no query's rows
 # group: [sql]
 
 require rls
@@ -15,18 +15,20 @@ statement ok
 CALL create_policy('p', 't', 'owner = ''alice''');
 
 # Thread 0 flips the database-wide setting while the others read. Enforcement runs before the
-# optimizer, so every read is filtered, whichever value it was planned under.
+# optimizer, so every read is filtered, whichever value it was planned under. Not
+# disabled_optimizers: DuckDB reads that set without a lock, and swapping it under a running query
+# is a use-after-free in DuckDB itself.
 concurrentloop threadid 0 4
 
 loop i 0 300
 
 onlyif threadid=0
 statement ok
-SET GLOBAL disabled_optimizers = 'extension';
+SET GLOBAL enable_optimizer = false;
 
 onlyif threadid=0
 statement ok
-SET GLOBAL disabled_optimizers = '';
+SET GLOBAL enable_optimizer = true;
 
 skipif threadid=0
 query I
