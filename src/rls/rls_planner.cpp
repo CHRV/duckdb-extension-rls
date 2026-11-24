@@ -117,7 +117,8 @@ static void WrapGetWithRLSFilter(PlannerExtensionInput &input, unique_ptr<Logica
                                  const RLSTableState &state, const vector<RLSCommand> &commands,
                                  TableCatalogEntry &table) {
 	auto original_table_index = get.table_index;
-	idx_t original_output_size = get.GetColumnIds().size();
+	// A scan projecting nothing, as in count(*), still exposes one binding (LogicalGet::GetColumnBindings).
+	idx_t original_output_size = MaxValue<idx_t>(get.GetColumnIds().size(), 1);
 
 	auto scan_table_index = input.binder.GenerateTableIndex();
 	get.table_index = scan_table_index;

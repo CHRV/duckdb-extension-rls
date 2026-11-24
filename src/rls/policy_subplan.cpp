@@ -65,7 +65,8 @@ void ReplaceScanWithPolicySubplan(PlannerExtensionInput &input, unique_ptr<Logic
                                   const RLSTableState &state, const vector<RLSCommand> &commands,
                                   TableCatalogEntry &table) {
 	auto original_table_index = get.table_index;
-	auto output_size = get.GetColumnIds().size();
+	// RenderSelectList gives a scan projecting nothing one column, as LogicalGet::GetColumnBindings does.
+	auto output_size = MaxValue<idx_t>(get.GetColumnIds().size(), 1);
 	auto sql = "SELECT " + RenderSelectList(get) + " FROM " + RLSQualifiedTableName(table) + " WHERE " +
 	           RenderPredicate(state, commands);
 
