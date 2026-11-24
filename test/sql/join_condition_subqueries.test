@@ -1,0 +1,92 @@
+# name: test/sql/join_condition_subqueries.test
+# description: A subquery nested in the operand of another, in an outer join's condition, is filtered
+# group: [sql]
+
+require rls
+
+statement ok
+CREATE TABLE s (id INTEGER, owner VARCHAR, secret VARCHAR);
+
+statement ok
+INSERT INTO s VALUES (1, 'bob', 'mine'), (2, 'alice', 'hers'), (3, 'alice', 'top');
+
+statement ok
+CALL enable_rls('s');
+
+statement ok
+CALL create_policy('own', 's', 'owner = ''bob''');
+
+query I
+SELECT count(*) FROM s;
+----
+1
+
+# The binder leaves a subquery in an outer join's condition unplanned until after enforcement, and the
+# left operand of IN, = ANY or > ALL is stored inside the subquery expression rather than beside it.
+# A scalar subquery there reads the protected table like any other.
+query I
+SELECT n.i FROM range(0, 5) n(i) LEFT JOIN (SELECT 1) one(x)
+    ON ((SELECT count(*) FROM s) = n.i) IN (SELECT true)
+WHERE one.x IS NOT NULL;
+----
+1
+
+query I
+SELECT n.i FROM range(0, 5) n(i) RIGHT JOIN (SELECT 1) one(x)
+    ON ((SELECT count(*) FROM s) = n.i) IN (SELECT true);
+----
+1
+
+query I
+SELECT n.i FROM range(0, 5) n(i) FULL OUTER JOIN (SELECT 1) one(x)
+    ON ((SELECT count(*) FROM s) = n.i) IN (SELECT true)
+WHERE one.x IS NOT NULL AND n.i IS NOT NULL;
+----
+1
+
+query I
+SELECT n.i FROM range(0, 5) n(i) SEMI JOIN (SELECT 1) one(x)
+    ON ((SELECT count(*) FROM s) = n.i) IN (SELECT true);
+----
+1
+
+query I
+SELECT n.i FROM range(0, 5) n(i) ANTI JOIN (SELECT 1) one(x)
+    ON ((SELECT count(*) FROM s) = n.i) IN (SELECT true)
+ORDER BY n.i;
+----
+0
+2
+3
+4
+
+query I
+SELECT n.i FROM range(0, 5) n(i) LEFT JOIN (SELECT 1) one(x)
+    ON ((SELECT count(*) FROM s) = n.i) = ANY (SELECT true)
+WHERE one.x IS NOT NULL;
+----
+1
+
+# Unfiltered the count is 3, which is more than 2.
+query I
+SELECT count(*) FROM range(0, 5) n(i) LEFT JOIN (SELECT 1) one(x)
+    ON (SELECT count(*) FROM s) > ALL (SELECT 2)
+WHERE one.x IS NOT NULL;
+----
+0
+
+# Nested one level deeper: the operand of an IN that is itself the operand of an IN.
+query I
+SELECT count(*) FROM range(0, 5) n(i) LEFT JOIN (SELECT 1) one(x)
+    ON ((SELECT count(*) FROM s) IN (SELECT 1)) IN (SELECT true)
+WHERE one.x IS NOT NULL;
+----
+5
+
+# A hidden value cannot be tested for either.
+query I
+SELECT count(*) FROM (SELECT 1) l(a) LEFT JOIN (SELECT 1) one(x)
+    ON (SELECT max(secret) FROM s WHERE owner = 'alice') IN (SELECT 'top')
+WHERE one.x IS NOT NULL;
+----
+0

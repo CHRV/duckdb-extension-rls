@@ -415,19 +415,28 @@ static void RefuseAlteringThePolicyLog(LogicalAlter &alter) {
 static void ApplyRLSToQueryPlan(PlannerExtensionInput &input, unique_ptr<LogicalOperator> &plan,
                                 RLSPlanState &rls_state);
 
-//! The binder plans most subqueries into joins, but leaves some as expressions - in a join condition,
-//! for one - until after this pass. Each carries a plan of its own that the descent through children
-//! never reaches. None of them is the scan feeding a write, whatever table it reads.
+//! Every subquery in an expression, at any depth. A subquery's own operands - the left side of IN,
+//! = ANY or > ALL - are children of the subquery expression and can hold subqueries of their own, so
+//! the walk goes on below a subquery it has found rather than stopping there, as
+//! ExpressionIterator::VisitExpressionMutable would.
+static void ApplyRLSToSubqueriesIn(PlannerExtensionInput &input, Expression &expression, RLSPlanState &rls_state) {
+	if (expression.GetExpressionClass() == ExpressionClass::BOUND_SUBQUERY) {
+		auto &subquery = expression.Cast<BoundSubqueryExpression>();
+		auto saved_has_target = rls_state.has_write_target;
+		rls_state.has_write_target = false;
+		ApplyRLSToQueryPlan(input, subquery.SubqueryMutable().plan, rls_state);
+		rls_state.has_write_target = saved_has_target;
+	}
+	ExpressionIterator::EnumerateChildren(expression,
+	                                      [&](Expression &child) { ApplyRLSToSubqueriesIn(input, child, rls_state); });
+}
+
+//! The binder plans most subqueries into joins, but leaves some as expressions - in an outer join's
+//! condition, for one - until after this pass. Each carries a plan of its own that the descent through
+//! children never reaches. None of them is the scan feeding a write, whatever table it reads.
 static void ApplyRLSToSubqueries(PlannerExtensionInput &input, LogicalOperator &op, RLSPlanState &rls_state) {
-	LogicalOperatorVisitor::EnumerateExpressions(op, [&](unique_ptr<Expression> *expression) {
-		ExpressionIterator::VisitExpressionMutable<BoundSubqueryExpression>(
-		    *expression, [&](BoundSubqueryExpression &subquery, unique_ptr<Expression> &) {
-			    auto saved_has_target = rls_state.has_write_target;
-			    rls_state.has_write_target = false;
-			    ApplyRLSToQueryPlan(input, subquery.SubqueryMutable().plan, rls_state);
-			    rls_state.has_write_target = saved_has_target;
-		    });
-	});
+	LogicalOperatorVisitor::EnumerateExpressions(
+	    op, [&](unique_ptr<Expression> *expression) { ApplyRLSToSubqueriesIn(input, **expression, rls_state); });
 }
 
 static void ApplyRLSToQueryPlan(PlannerExtensionInput &input, unique_ptr<LogicalOperator> &plan,

@@ -364,9 +364,10 @@ connection's included: every other query keeps running, and `DETACH` is the way 
 | `write_check.test` | WITH CHECK on INSERT and UPDATE |
 | `expressions.test` | What a policy expression may contain |
 | `subqueries.test` | Subqueries in USING and in WITH CHECK, including correlated and nested RLS |
+| `join_condition_subqueries.test` | A query's subquery nested in another's operand in an outer join's condition |
 | `enforcement.test` | RETURNING, MERGE INTO / ON CONFLICT, per-scan commands, optimizer settings, PREPARE |
 | `optimizer_race.test` | The optimizer switched off and on from another connection while protected tables are read |
-| `optimizer_off/*.test` | Seventeen of the files above replayed with the optimizer off for every connection |
+| `optimizer_off/*.test` | Eighteen of the files above replayed with the optimizer off for every connection |
 | `bypass.test` | `rls_bypass` at session and global scope, and what it does and does not switch off |
 | `write_visibility.test` | A row the `SELECT` policies hide cannot be updated, deleted or returned |
 | `persistence.test` | Policies across a reopening, and what may not be done to the log |
