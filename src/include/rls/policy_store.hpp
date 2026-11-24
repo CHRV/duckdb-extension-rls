@@ -4,6 +4,7 @@
 #include "duckdb/common/atomic.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/unordered_map.hpp"
+#include "duckdb/common/unordered_set.hpp"
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/planner/expression.hpp"
 #include "duckdb/storage/object_cache.hpp"
@@ -133,6 +134,13 @@ public:
 	bool CatalogLoaded(idx_t oid);
 	//! Records that it has, and the sequence number the next appended operation should carry.
 	void MarkCatalogLoaded(idx_t oid, int64_t next_sequence);
+	//! Held for the whole of a replay, so that one database's log is replayed once: a second replay
+	//! from an older snapshot would undo policy changes committed in between.
+	unique_lock<mutex> LockCatalogLoads();
+	//! Forgets everything kept for these databases, which have been detached. An oid is never handed
+	//! out again, so nothing can reach their policies any more, and leaving them would keep
+	//! HasEnabledTable true with nothing left to protect.
+	void ForgetDatabases(const vector<idx_t> &oids);
 	//! Records that this database's log exists but could not be read, and why. Its tables are then
 	//! refused to every query rather than read unprotected, while queries that touch nothing in it -
 	//! DETACH included - keep working. Cleared by the next successful load.
@@ -188,6 +196,8 @@ private:
 	void RecomputeEnabledTables();
 
 	mutex store_lock;
+	//! See LockCatalogLoads. Never taken while store_lock is held.
+	mutex load_lock;
 	unordered_map<RLSTableKey, RLSTableState, RLSTableKeyHash> tables;
 	//! Oid of every attached database whose log has been replayed, mapped to the next sequence
 	//! number for it. Guarded by store_lock, like the policies it is bookkeeping for.

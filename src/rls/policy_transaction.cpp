@@ -220,6 +220,9 @@ void RLSTransactionState::QueryBegin(ClientContext &context) {
 	// reads may_bypass instead of asking rls/bypass.hpp directly.
 	may_bypass = RLSMayBypass(context);
 	protecting_anything = TablesProtected(context);
+	// OnFinalizePrepare refuses a plan the pass never saw whenever a log is reachable, but DuckDB only
+	// calls it while CanRequestRebind says yes, so that has to count the log as well.
+	checking_plans = protecting_anything || store.HasReachablePolicyLog();
 }
 
 void RLSTransactionState::EnsureQueryBegun(ClientContext &context) {
@@ -252,7 +255,7 @@ RebindQueryInfo RLSTransactionState::OnFinalizePrepare(ClientContext &context, P
 }
 
 bool RLSTransactionState::CanRequestRebind() {
-	return protecting_anything;
+	return checking_plans;
 }
 
 RebindQueryInfo RLSTransactionState::OnRebindPreparedStatement(ClientContext &, BindPreparedStatementCallbackInfo &,

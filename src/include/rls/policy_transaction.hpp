@@ -61,12 +61,13 @@ public:
 	//! return it makes.
 	void MarkEnforcementRan();
 
-	//! A statement prepared before a policy existed carries a plan with no filter in it, and policy
-	//! changes are invisible to the catalog version DuckDB watches to decide on a rebind. So while
-	//! any table is protected, a prepared statement is re-planned on execution rather than replayed.
+	//! Whether DuckDB should plan on a copy and ask OnFinalizePrepare about the result.
 	bool CanRequestRebind() override;
 	//! DuckDB 2.0 folded OnExecutePrepared into this one: bind_execute.cpp asks every registered
 	//! state here, and nowhere else, whether executing a prepared statement should re-plan first.
+	//! A statement prepared before a policy existed carries a plan with no filter in it, and policy
+	//! changes are invisible to the catalog version DuckDB watches to decide on a rebind. So while
+	//! any table is protected, a prepared statement is re-planned on execution rather than replayed.
 	RebindQueryInfo OnRebindPreparedStatement(ClientContext &context, BindPreparedStatementCallbackInfo &info,
 	                                          RebindQueryInfo current_rebind) override;
 
@@ -94,6 +95,9 @@ private:
 	//! Whether any table was protected when the current query began. CanRequestRebind carries no
 	//! context to look it up with, and QueryBegin runs before anything is planned.
 	bool protecting_anything = false;
+	//! Whether OnFinalizePrepare has anything to check: a protected table, or a reachable log, which
+	//! is guarded for every connection, bypassing or not.
+	bool checking_plans = false;
 	//! Whether this connection may bypass, as answered once at QueryBegin for the query in progress.
 	//! Cached rather than asked again on every call, because TryGetEnabledState is called once per
 	//! scan and per write operator instead of once per plan, and RLSBypassFromSetting does a
@@ -112,9 +116,7 @@ private:
 	//! make up for is the first - which is the only one that can be planned with no state.
 	bool query_begun = false;
 	//! The databases this connection has already seen loaded, passed to RLSLoadPersistedPolicies on
-	//! every QueryBegin so the walk is cheap once nothing has been attached. A detached database's
-	//! entry is left in here on purpose: it costs one slot and is never consulted again, since
-	//! DatabaseManager::NextOid never reuses an oid.
+	//! every QueryBegin so the walk is cheap once nothing has been attached or detached.
 	RLSCatalogMemo catalog_memo;
 	//! Whether this transaction currently holds RLSPolicyStore's policy-change lock. Set the first
 	//! time Push takes it, and not reset until ReleasePolicyChange runs on commit or rollback - a

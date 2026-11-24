@@ -95,5 +95,27 @@ EXPLAIN ANALYZE DROP TABLE v.__rls.policy_log;
 ----
 where row-level security keeps the policies
 
+# COPY FROM DATABASE recreates every schema of the source in the target, the log's included.
+statement ok
+ATTACH '{TEST_DIR}/log_damage_copy.db' AS c;
+
+statement error
+COPY FROM DATABASE v TO c;
+----
+where row-level security keeps the policies
+
+statement error
+COPY FROM DATABASE v TO c (SCHEMA);
+----
+where row-level security keeps the policies
+
+query I
+SELECT count(*) FROM duckdb_schemas() WHERE database_name = 'c' AND schema_name = '__rls';
+----
+0
+
+statement ok
+DETACH c;
+
 statement ok
 DETACH v;

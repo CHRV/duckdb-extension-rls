@@ -18,6 +18,7 @@
 #include "duckdb/planner/operator/logical_merge_into.hpp"
 #include "duckdb/common/enum_util.hpp"
 #include "duckdb/common/unordered_set.hpp"
+#include "duckdb/planner/operator/logical_copy_database.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_update.hpp"
 #include "rls/policy_persistence.hpp"
@@ -282,9 +283,22 @@ static optional_ptr<const Identifier> CreatedInSchema(LogicalOperator &plan) {
 //! its own through the catalog, not by planning a statement, so this never stands in its way. Another
 //! build, or DuckDB without the extension, can still write there, which is why reading the log
 //! tolerates what it finds.
-static void RefuseCreatingInThePolicyLogSchema(LogicalOperator &plan) {
+static bool CreatesInThePolicyLogSchema(LogicalOperator &plan) {
+	if (plan.type == LogicalOperatorType::LOGICAL_COPY_DATABASE) {
+		// COPY FROM DATABASE creates every schema and entry of the source, the source's log included.
+		for (auto &entry : plan.Cast<LogicalCopyDatabase>().info->entries) {
+			if (RLSIsPolicyLogSchema(entry->GetQualifiedName().Schema().GetIdentifierName())) {
+				return true;
+			}
+		}
+		return false;
+	}
 	auto schema = CreatedInSchema(plan);
-	if (!schema || !RLSIsPolicyLogSchema(schema->GetIdentifierName())) {
+	return schema && RLSIsPolicyLogSchema(schema->GetIdentifierName());
+}
+
+static void RefuseCreatingInThePolicyLogSchema(LogicalOperator &plan) {
+	if (!CreatesInThePolicyLogSchema(plan)) {
 		return;
 	}
 	throw PermissionException(

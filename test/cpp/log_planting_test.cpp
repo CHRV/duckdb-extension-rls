@@ -101,6 +101,25 @@ int main() {
 		Check("the reopened database replays the policy", VisibleRows(alice) == 1);
 	}
 
+	printf("\n-- a row with no sequence number is a damaged log, which fences off its own database only\n");
+	{
+		auto db = OpenWithoutRLS(path);
+		Connection plain(*db);
+		Check("a row with no sequence number goes in",
+		      Succeeds(plain, "INSERT INTO __rls.policy_log (seq, operation, schema_name, table_name, permissive, "
+		                      "command, has_subquery, check_has_subquery) "
+		                      "VALUES (NULL, 'FROM_THE_FUTURE', 'main', 't', true, 'ALL', false, false)"));
+	}
+	{
+		DuckDB db(nullptr);
+		Connection con(db);
+		Succeeds(con, Attach(path, "n").c_str());
+		Check("its tables are refused", FailsWith(con, "SELECT count(*) FROM n.main.t", "no sequence number"));
+		Check("a query touching nothing in it runs", Count(con, "SELECT 42") == 42);
+		Check("DETACH is the way out", Succeeds(con, "DETACH n"));
+		Check("and the instance carries on", Count(con, "SELECT 42") == 42);
+	}
+
 	RemoveDatabase(path);
 
 	// Whatever sits where the log goes, the damage stays inside that database.

@@ -121,12 +121,14 @@ static bool IsDuckFileCatalog(Catalog &catalog) {
 //! next time: an in-memory database closes with the process, and a read-only one cannot be written
 //! to at all. Neither is an error - enforcement for the life of the instance is what was asked for
 //! and is what happens - so the caller carries on without a log.
+bool RLSDatabasePersists(AttachedDatabase &attached) {
+	return IsDuckFileCatalog(attached.GetCatalog()) && !attached.IsReadOnly() && !attached.IsTemporary() &&
+	       !attached.IsSystem();
+}
+
 static shared_ptr<AttachedDatabase> LoggableDatabase(ClientContext &context, idx_t catalog_oid) {
 	auto attached = RLSFindDatabase(context, catalog_oid);
-	if (!attached || !IsDuckFileCatalog(attached->GetCatalog())) {
-		return nullptr;
-	}
-	if (attached->IsReadOnly() || attached->IsTemporary() || attached->IsSystem()) {
+	if (!attached || !RLSDatabasePersists(*attached)) {
 		return nullptr;
 	}
 	return attached;
@@ -222,6 +224,18 @@ static bool BoolOrFalse(const Value &value) {
 //! Reads the whole log through the storage layer rather than by running a query: this is called
 //! from QueryBegin, where the statement that is about to run has not been planned yet and no
 //! second one can be started, and it keeps the read outside the enforcement the log itself is under.
+//! The command of a logged policy. A name this build does not know means the log is damaged, which is
+//! reported as such rather than as the binder error a mistyped create_policy() argument gets.
+static RLSCommand LogCommand(Catalog &catalog, const Value &value) {
+	try {
+		return RLSCommandFromString(value.ToString());
+	} catch (BinderException &) {
+		throw InvalidInputException("the row-level security policy log in database '%s' has a policy for the "
+		                            "unknown command '%s'; this build cannot read it",
+		                            catalog.GetName().GetIdentifierName(), value.ToString());
+	}
+}
+
 //! Returns the operations in replay order, and sets `next_seq` to the first sequence number the log
 //! has not used.
 static vector<RLSOperation> ReadLog(ClientContext &context, Catalog &catalog, DuckTransaction &transaction,
@@ -269,7 +283,13 @@ static vector<RLSOperation> ReadLog(ClientContext &context, Catalog &catalog, Du
 			break;
 		}
 		for (idx_t row = 0; row < chunk.size(); row++) {
-			auto seq = chunk.GetValue(LOG_SEQ, row).GetValue<int64_t>();
+			auto seq_value = chunk.GetValue(LOG_SEQ, row);
+			if (seq_value.IsNull()) {
+				throw InvalidInputException("the row-level security policy log in database '%s' has a row with no "
+				                            "sequence number; this build cannot read it",
+				                            catalog.GetName().GetIdentifierName());
+			}
+			auto seq = seq_value.GetValue<int64_t>();
 			last_seq = MaxValue(last_seq, seq);
 			RLSOperationType type;
 			if (!OperationFromString(chunk.GetValue(LOG_OPERATION, row).ToString(), type)) {
@@ -288,7 +308,7 @@ static vector<RLSOperation> ReadLog(ClientContext &context, Catalog &catalog, Du
 			op.policy.using_expr = StringOrEmpty(chunk.GetValue(LOG_USING, row));
 			op.policy.check_expr = StringOrEmpty(chunk.GetValue(LOG_CHECK, row));
 			op.policy.permissive = BoolOrFalse(chunk.GetValue(LOG_PERMISSIVE, row));
-			op.policy.command = RLSCommandFromString(chunk.GetValue(LOG_COMMAND, row).ToString());
+			op.policy.command = LogCommand(catalog, chunk.GetValue(LOG_COMMAND, row));
 			op.policy.has_subquery = BoolOrFalse(chunk.GetValue(LOG_HAS_SUBQUERY, row));
 			op.policy.check_has_subquery = BoolOrFalse(chunk.GetValue(LOG_CHECK_HAS_SUBQUERY, row));
 			result.emplace_back(seq, std::move(op));
@@ -334,9 +354,6 @@ static void LoadCatalogIn(ClientContext &context, Catalog &catalog, DuckTransact
 
 	int64_t next_seq;
 	auto operations = ReadLog(context, catalog, transaction, *table_entry, next_seq);
-	// Replaying a log twice lands on the same state - an ADD replaces by name, a DROP of what is not
-	// there does nothing - so two connections racing on their first query cost a second replay and
-	// nothing else.
 	store.Apply(operations);
 	store.MarkCatalogLoaded(catalog.GetOid(), next_seq);
 }
@@ -344,8 +361,17 @@ static void LoadCatalogIn(ClientContext &context, Catalog &catalog, DuckTransact
 //! Reads the log in a read-only transaction of its own rather than the statement's. A transaction
 //! that has touched a database cannot DETACH it, and the statement that triggered the load may be
 //! that very DETACH, run on a database just attached.
+//!
+//! One load at a time, checked again once it is this one's turn. A replay applies a snapshot of the
+//! log over the store, and two of them racing would let the later one, reading from a snapshot taken
+//! before the other connection dropped a policy and committed, put that policy back in force.
 static void LoadCatalog(ClientContext &context, Catalog &catalog) {
-	if (RLSPolicyStore::Get(context).CatalogLoaded(catalog.GetOid())) {
+	auto &store = RLSPolicyStore::Get(context);
+	if (store.CatalogLoaded(catalog.GetOid())) {
+		return;
+	}
+	auto load_guard = store.LockCatalogLoads();
+	if (store.CatalogLoaded(catalog.GetOid())) {
 		return;
 	}
 	auto &manager = DuckTransactionManager::Get(catalog.GetAttached());
@@ -359,14 +385,32 @@ static void LoadCatalog(ClientContext &context, Catalog &catalog) {
 	manager.RollbackTransaction(transaction);
 }
 
+//! Drops what the store keeps for the databases this connection saw attached and that are gone now.
+//! Only those: a database missing from this connection's list may simply have been attached since
+//! the list was taken, and forgetting its policies would leave it unprotected.
+static void ForgetDetached(RLSPolicyStore &store, RLSCatalogMemo &memo, const unordered_set<idx_t> &attached) {
+	vector<idx_t> detached;
+	for (auto oid : memo.loaded) {
+		if (attached.count(oid) == 0) {
+			detached.push_back(oid);
+		}
+	}
+	for (auto oid : detached) {
+		memo.loaded.erase(oid);
+	}
+	store.ForgetDatabases(detached);
+}
+
 void RLSLoadPersistedPolicies(ClientContext &context, RLSCatalogMemo &memo) {
 	auto &store = RLSPolicyStore::Get(context);
+	unordered_set<idx_t> attached_oids;
 	for (auto &attached : DatabaseManager::Get(context).GetDatabases(context)) {
 		if (attached->IsSystem() || attached->IsTemporary()) {
 			continue;
 		}
 		auto &catalog = attached->GetCatalog();
 		auto oid = catalog.GetOid();
+		attached_oids.insert(oid);
 		if (memo.loaded.count(oid) > 0) {
 			continue;
 		}
@@ -379,8 +423,7 @@ void RLSLoadPersistedPolicies(ClientContext &context, RLSCatalogMemo &memo) {
 				// error while reading it fails this query and is retried by the next one.
 				ErrorData error(ex);
 				auto type = error.Type();
-				if (type != ExceptionType::INVALID_INPUT && type != ExceptionType::CONVERSION &&
-				    type != ExceptionType::BINDER && type != ExceptionType::CATALOG) {
+				if (type != ExceptionType::INVALID_INPUT && type != ExceptionType::CONVERSION) {
 					throw;
 				}
 				// A damaged log is refused, not ignored - but only for the tables it protects, which
@@ -391,15 +434,15 @@ void RLSLoadPersistedPolicies(ClientContext &context, RLSCatalogMemo &memo) {
 		}
 		memo.loaded.insert(oid);
 	}
+	// Every attached database is in the memo by now, so a larger memo holds one that was detached.
+	if (memo.loaded.size() > attached_oids.size()) {
+		ForgetDetached(store, memo, attached_oids);
+	}
 }
 
 //===--------------------------------------------------------------------===//
 // Writing
 //===--------------------------------------------------------------------===//
-
-bool RLSDatabasePersists(ClientContext &context, idx_t catalog_oid) {
-	return LoggableDatabase(context, catalog_oid) != nullptr;
-}
 
 static void AppendOperation(ClientContext &context, Catalog &catalog, const RLSOperation &op) {
 	// The log has to be read before it is written, or a fresh connection would stamp sequence

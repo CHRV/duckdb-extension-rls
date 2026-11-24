@@ -139,10 +139,12 @@ bool RLSPolicyStore::CatalogLoaded(idx_t oid) {
 	return loaded_catalogs.find(oid) != loaded_catalogs.end();
 }
 
+unique_lock<mutex> RLSPolicyStore::LockCatalogLoads() {
+	return unique_lock<mutex>(load_lock);
+}
+
 void RLSPolicyStore::MarkCatalogLoaded(idx_t oid, int64_t next_sequence) {
 	lock_guard<mutex> guard(store_lock);
-	// Two connections racing on their first query both replay, and both land here. Keeping the
-	// higher sequence number is what stops the loser from handing out numbers already in the log.
 	// A fresh entry starts at 0, which next_sequence never goes below.
 	auto &next = loaded_catalogs[oid];
 	next = MaxValue<int64_t>(next, next_sequence);
@@ -161,11 +163,8 @@ bool RLSPolicyStore::HasUnreadableLog() const {
 }
 
 bool RLSPolicyStore::IsLogUnreadable(idx_t oid) {
-	if (unreadable_count == 0) {
-		return false;
-	}
-	lock_guard<mutex> guard(store_lock);
-	return unreadable_logs.find(oid) != unreadable_logs.end();
+	string reason;
+	return TryGetUnreadableLog(oid, reason);
 }
 
 bool RLSPolicyStore::TryGetUnreadableLog(idx_t oid, string &reason) {
@@ -179,6 +178,27 @@ bool RLSPolicyStore::TryGetUnreadableLog(idx_t oid, string &reason) {
 	}
 	reason = entry->second;
 	return true;
+}
+
+void RLSPolicyStore::ForgetDatabases(const vector<idx_t> &oids) {
+	if (oids.empty()) {
+		return;
+	}
+	unordered_set<idx_t> forgotten(oids.begin(), oids.end());
+	lock_guard<mutex> guard(store_lock);
+	for (auto entry = tables.begin(); entry != tables.end();) {
+		if (forgotten.count(entry->first.catalog_oid) > 0) {
+			entry = tables.erase(entry);
+		} else {
+			++entry;
+		}
+	}
+	for (auto oid : oids) {
+		loaded_catalogs.erase(oid);
+		unreadable_logs.erase(oid);
+	}
+	unreadable_count = unreadable_logs.size();
+	RecomputeEnabledTables();
 }
 
 int64_t RLSPolicyStore::ReserveLogSequence(idx_t oid) {

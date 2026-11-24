@@ -8,6 +8,7 @@
 #include "duckdb/main/client_context.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/attached_database.hpp"
+#include "duckdb/main/database_manager.hpp"
 #include "duckdb/main/extension/extension_loader.hpp"
 #include "duckdb/planner/expression/bound_constant_expression.hpp"
 #include "duckdb/planner/expression/bound_function_expression.hpp"
@@ -298,19 +299,34 @@ struct RLSListState : public GlobalTableFunctionState {
 	idx_t offset = 0;
 };
 
-//! Every listed table whose database is still attached, with the alias it is attached under now, in
-//! a stable order so that tests and introspection are deterministic.
-static vector<pair<string, pair<RLSTableKey, RLSTableState>>> ListAttached(ClientContext &context) {
-	vector<pair<string, pair<RLSTableKey, RLSTableState>>> result;
-	for (auto &entry : RLSTransactionState::Get(context).List(context)) {
-		auto database = RLSFindDatabase(context, entry.first.catalog_oid);
-		if (database) {
-			result.emplace_back(database->GetName().GetIdentifierName(), std::move(entry));
-		}
+struct RLSListedTable {
+	//! The alias the database is attached under now.
+	string database_name;
+	bool persists;
+	RLSTableKey key;
+	RLSTableState state;
+};
+
+//! Every listed table whose database is still attached, in a stable order so that tests and
+//! introspection are deterministic.
+static vector<RLSListedTable> ListAttached(ClientContext &context) {
+	unordered_map<idx_t, shared_ptr<AttachedDatabase>> databases;
+	for (auto &attached : DatabaseManager::Get(context).GetDatabases(context)) {
+		databases.emplace(attached->GetCatalog().GetOid(), attached);
 	}
-	std::sort(result.begin(), result.end(), [](const auto &lhs, const auto &rhs) {
-		return std::tie(lhs.first, lhs.second.first.schema, lhs.second.first.table) <
-		       std::tie(rhs.first, rhs.second.first.schema, rhs.second.first.table);
+	vector<RLSListedTable> result;
+	for (auto &entry : RLSTransactionState::Get(context).List(context)) {
+		auto database = databases.find(entry.first.catalog_oid);
+		if (database == databases.end()) {
+			continue;
+		}
+		auto &attached = *database->second;
+		result.push_back({attached.GetName().GetIdentifierName(), RLSDatabasePersists(attached), std::move(entry.first),
+		                  std::move(entry.second)});
+	}
+	std::sort(result.begin(), result.end(), [](const RLSListedTable &lhs, const RLSListedTable &rhs) {
+		return std::tie(lhs.database_name, lhs.key.schema, lhs.key.table) <
+		       std::tie(rhs.database_name, rhs.key.schema, rhs.key.table);
 	});
 	return result;
 }
@@ -338,14 +354,13 @@ static unique_ptr<FunctionData> RLSTablesBind(ClientContext &, TableFunctionBind
 static unique_ptr<GlobalTableFunctionState> RLSTablesInit(ClientContext &context, TableFunctionInitInput &) {
 	auto state = make_uniq<RLSListState>();
 	for (auto &listed : ListAttached(context)) {
-		auto &key = listed.second.first;
-		auto &table = listed.second.second;
-		// Whether this table's policies outlive the instance. False for an in-memory database, where
-		// they have nothing to outlive, and for one attached read-only, where they are lost on close -
-		// which is worth saying out loud rather than discovering at the next open.
-		state->rows.push_back({Value(listed.first), Value(key.schema), Value(key.table), Value::BOOLEAN(table.enabled),
-		                       Value::BIGINT(NumericCast<int64_t>(table.policies.size())),
-		                       Value::BOOLEAN(RLSDatabasePersists(context, key.catalog_oid))});
+		// `persisted` says whether this table's policies outlive the instance. False for an in-memory
+		// database, where they have nothing to outlive, and for one attached read-only, where they are
+		// lost on close - which is worth saying out loud rather than discovering at the next open.
+		state->rows.push_back({Value(listed.database_name), Value(listed.key.schema), Value(listed.key.table),
+		                       Value::BOOLEAN(listed.state.enabled),
+		                       Value::BIGINT(NumericCast<int64_t>(listed.state.policies.size())),
+		                       Value::BOOLEAN(listed.persists)});
 	}
 	return std::move(state);
 }
@@ -362,9 +377,9 @@ static unique_ptr<FunctionData> RLSPoliciesBind(ClientContext &, TableFunctionBi
 static unique_ptr<GlobalTableFunctionState> RLSPoliciesInit(ClientContext &context, TableFunctionInitInput &) {
 	auto state = make_uniq<RLSListState>();
 	for (auto &listed : ListAttached(context)) {
-		auto &key = listed.second.first;
-		for (auto &policy : listed.second.second.policies) {
-			state->rows.push_back({Value(listed.first), Value(key.schema), Value(key.table), Value(policy.name),
+		auto &key = listed.key;
+		for (auto &policy : listed.state.policies) {
+			state->rows.push_back({Value(listed.database_name), Value(key.schema), Value(key.table), Value(policy.name),
 			                       Value::BOOLEAN(policy.permissive), Value(RLSCommandToString(policy.command)),
 			                       Value(policy.using_expr),
 			                       policy.check_expr.empty() ? Value(LogicalType::VARCHAR) : Value(policy.check_expr)});

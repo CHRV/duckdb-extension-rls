@@ -260,7 +260,10 @@ The replay happens at the start of a query, before anything is planned and befor
 whether any table is protected - so a reopened database is filtered from its first statement, not
 its second. It runs once per attached database, and reads through the storage layer rather than by
 running a query of its own. A database attached later is replayed by the next query after it is
-attached.
+attached. Replays take turns, so two connections reaching a fresh database at once read its log
+once: a second replay, from a snapshot taken before the first connection dropped a policy, would put
+that policy back. A detached database's policies are forgotten by the next query of a connection
+that saw it attached; its oid is never handed out again, so nothing could reach them.
 
 Policies belong to the file, not to the name it is attached under: the log records the schema and
 table, and the database name comes from wherever the file is attached this time.
@@ -330,7 +333,8 @@ these do not. This is not an authority boundary and does not pretend to be one: 
 send arbitrary SQL can still drop every policy by name. It is the difference between stopping
 enforcement and stopping it silently.
 
-These guards run right after binding, whatever the optimizer settings say. Another build, or DuckDB
+These guards run right after binding, whatever the optimizer settings say, and cover
+`COPY FROM DATABASE`, which would recreate the source's log schema in the target. Another build, or DuckDB
 without the extension, can still write to the file, so reading the log does not rely on them. A view
 or anything else that is
 not a table under the log's name reads as no log at all - no log table can have been there beside
@@ -484,10 +488,6 @@ subquery are refused when the policy is declared - as they are in PostgreSQL.
 
 ## Known gaps
 
-- **A detached database's entries stay in memory.** Its oid is never attached again, so nothing is
-  mis-filtered and `rls_tables()` no longer lists them, but `HasEnabledTable()` goes on counting
-  them, which keeps prepared statements re-planned on every execution. That is the fail-closed
-  direction, so it is left alone rather than given a `DETACH` hook.
 - **No users and no roles.** No `TO role` clause, no role hierarchy, and nothing that identifies a
   connection. `rls_bypass` is the nearest thing to PostgreSQL's `BYPASSRLS`, and there is no
   equivalent of `FORCE ROW LEVEL SECURITY` - both of those rest on object ownership, which DuckDB
@@ -563,6 +563,7 @@ and that a transaction changing no policy never takes the flag at all.
 (`load_extensions = false`), standing in for another build or plain DuckDB: the extension refuses
 those writes itself. It covers that a row this build does not understand still counts when the next
 sequence number is handed out, so a policy declared afterwards is not numbered before it; that a
+row with no sequence number reads as a damaged log rather than failing every query; that a
 view where the log goes reads as no policies and refuses declaring one until it is dropped; and
 that a log table this build cannot read fences off the tables of its own database only, bypassing
 connections included, with `DETACH` as the way out.
