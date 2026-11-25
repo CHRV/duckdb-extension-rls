@@ -291,9 +291,27 @@ bool RLSTransactionState::CanRequestRebind() {
 	return checking_plans;
 }
 
-RebindQueryInfo RLSTransactionState::OnRebindPreparedStatement(ClientContext &, BindPreparedStatementCallbackInfo &,
+RebindQueryInfo RLSTransactionState::OnRebindPreparedStatement(ClientContext &context,
+                                                               BindPreparedStatementCallbackInfo &info,
                                                                RebindQueryInfo current_rebind) {
-	return protecting_anything ? RebindQueryInfo::ATTEMPT_TO_REBIND : current_rebind;
+	if (protecting_anything) {
+		return RebindQueryInfo::ATTEMPT_TO_REBIND;
+	}
+	// A DROP, ALTER or CREATE OR REPLACE is checked against what the policies read, and a rename
+	// planned to carry them across, when it is planned - for a bypassing connection too, which the
+	// line above lets through. One prepared before a policy existed has to be planned again.
+	switch (info.prepared_statement.statement_type) {
+	case StatementType::ALTER_STATEMENT:
+	case StatementType::DROP_STATEMENT:
+	case StatementType::CREATE_STATEMENT:
+		if (!List(context).empty()) {
+			return RebindQueryInfo::ATTEMPT_TO_REBIND;
+		}
+		break;
+	default:
+		break;
+	}
+	return current_rebind;
 }
 
 void RLSTransactionState::ReleasePolicyChange(ClientContext &context) {

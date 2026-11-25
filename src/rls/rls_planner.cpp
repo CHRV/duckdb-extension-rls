@@ -21,6 +21,7 @@
 #include "duckdb/planner/operator/logical_copy_database.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
 #include "duckdb/planner/operator/logical_update.hpp"
+#include "rls/policy_dependencies.hpp"
 #include "rls/policy_persistence.hpp"
 #include "rls/policy_predicate.hpp"
 #include "rls/policy_store.hpp"
@@ -587,6 +588,9 @@ static void RLSPostBindEntryPoint(PlannerExtensionInput &input, BoundStatement &
 	default:
 		break;
 	}
+	// Also for every connection: what is protected here is the policies, which are kept by name and
+	// read by name, not access to rows.
+	RLSRefuseBreakingPolicyDependencies(input.context, transaction_state, root);
 	if (IsMaintenancePlan(root)) {
 		return;
 	}

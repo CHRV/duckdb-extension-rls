@@ -365,10 +365,11 @@ connection's included: every other query keeps running, and `DETACH` is the way 
 | `expressions.test` | What a policy expression may contain |
 | `subqueries.test` | Subqueries in USING and in WITH CHECK, including correlated and nested RLS |
 | `join_condition_subqueries.test` | A query's subquery nested in another's operand in an outer join's condition |
+| `policy_dependencies.test` | What a policy reads cannot be dropped, redefined or taken over by an added column, bypass or not; no views or user macros |
 | `policy_name_resolution.test` | A policy's names against temp tables and macros, shadowing built-ins and operators, types, `search_path`, and a database attached under another alias |
 | `enforcement.test` | RETURNING, MERGE INTO / ON CONFLICT, per-scan commands, optimizer settings, PREPARE |
 | `optimizer_race.test` | The optimizer switched off and on from another connection while protected tables are read |
-| `optimizer_off/*.test` | Nineteen of the files above replayed with the optimizer off for every connection |
+| `optimizer_off/*.test` | Twenty of the files above replayed with the optimizer off for every connection |
 | `bypass.test` | `rls_bypass` at session and global scope, and what it does and does not switch off |
 | `write_visibility.test` | A row the `SELECT` policies hide cannot be updated, deleted or returned |
 | `persistence.test` | Policies across a reopening, and what may not be done to the log |
@@ -536,6 +537,44 @@ What this does not reach:
   `nextval('s')`, are not names to the parser and are resolved when the query runs.
 - **A database another database's policy names by its alias** can be detached, and another one
   attached under that alias in its place, as with a DuckDB view naming another database.
+
+### What a policy depends on
+
+PostgreSQL records in `pg_depend` that a policy depends on its table, on the columns it reads and on
+every object its expression names, and refuses to drop or alter those under it. DuckDB keeps the
+same kind of record for its own objects, but only between catalog entries, and a policy is not one.
+So the extension works the dependencies out from the policies themselves whenever a `DROP`, `ALTER`
+or `CREATE OR REPLACE` could break one, and refuses the statement with a message naming the policy,
+the way DuckDB refuses to drop a column a `CHECK` constraint reads:
+
+```
+Dependency Error: Cannot drop "acl.membership" because policy "member" on table memory.main.docs
+depends on it. Drop the policy with drop_policy() first, and create it again afterwards if it still
+applies.
+```
+
+| Statement | Refused when |
+| --- | --- |
+| `ALTER TABLE ... DROP COLUMN`, `RENAME COLUMN`, `ALTER ... TYPE`, struct field changes | a policy of the table reads that column, directly or from inside its subquery |
+| `ALTER TABLE ... ALTER ... TYPE` on any column | row-level security is enabled on the table and the connection may not bypass: the rewrite reads and writes every row, and a failed conversion reports the value |
+| `ALTER TABLE ... RENAME TO` | row-level security is enabled on the table or it holds policies, which are kept under its name |
+| `DROP`, `CREATE OR REPLACE`, `ALTER` (rename, columns, overloads) of a table, function or type | a policy reads, calls or casts to it - whole-object, as DuckDB does for a trigger body |
+| `ALTER TABLE ... ADD COLUMN` on a table a policy reads | the new name is one the policy uses unqualified: `m.member = owner` would read `m.owner` |
+| `DROP SCHEMA ... CASCADE` | it holds something a policy of a table outside it reads |
+
+Columns no policy reads stay free, as does `ADD COLUMN` under any other name, `SET DEFAULT` and the
+like. These apply to bypassing connections too: bypass is about reading rows, and what is kept
+here is the policies, which are stored and read by name. `drop_policy()` releases what a policy held.
+
+A `DROP`, `ALTER` or `CREATE` prepared through the API is planned again when it is executed, once
+row-level security keeps anything at all, so these checks see the policies as they are then -
+for a bypassing connection too, which otherwise replays its prepared plans as they are.
+
+Two differences from PostgreSQL remain. A protected table can still be dropped, and keeps its
+policies under its name, so a table created under it again is protected (see *Known gaps*); and a
+policy declared but not yet committed by another transaction is not seen, so what it reads can be
+dropped meanwhile - after which the policy no longer binds and its table refuses every query, which
+is the safe direction.
 
 ## Known gaps
 

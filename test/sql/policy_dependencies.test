@@ -1,0 +1,276 @@
+# name: test/sql/policy_dependencies.test
+# description: What a policy reads cannot be dropped, renamed or redefined under it, as PostgreSQL's pg_depend has it
+# group: [sql]
+
+require rls
+
+statement ok
+CREATE SCHEMA acl;
+
+statement ok
+CREATE TABLE acl.membership (member VARCHAR, note VARCHAR);
+
+statement ok
+INSERT INTO acl.membership VALUES ('bob', 'x');
+
+statement ok
+CREATE TABLE t (owner VARCHAR, secret VARCHAR, extra INTEGER);
+
+statement ok
+INSERT INTO t VALUES ('bob', 'mine', 1), ('alice', 'hers', 2);
+
+statement ok
+CALL enable_rls('t');
+
+statement ok
+CALL create_policy('member', 't', 'EXISTS (SELECT 1 FROM acl.membership m WHERE m.member = owner)');
+
+query T
+SELECT string_agg(secret ORDER BY secret) FROM t;
+----
+mine
+
+# The column the policy reads, here only from inside its subquery.
+statement error
+ALTER TABLE t DROP COLUMN owner;
+----
+policy "member" on table memory.main.t depends on it
+
+statement error
+ALTER TABLE t RENAME COLUMN owner TO who;
+----
+policy "member" on table memory.main.t depends on it
+
+statement error
+ALTER TABLE t ALTER owner TYPE VARCHAR[];
+----
+policy "member" on table memory.main.t depends on it
+
+# A column no policy reads can be dropped and renamed.
+statement ok
+ALTER TABLE t RENAME COLUMN extra TO spare;
+
+statement ok
+ALTER TABLE t DROP COLUMN spare;
+
+statement ok
+ALTER TABLE t ADD COLUMN later INTEGER DEFAULT 0;
+
+# Changing a column's type rewrites every row, the hidden ones included: a failed conversion would
+# name a value this connection may not see.
+statement error
+ALTER TABLE t ALTER secret TYPE INTEGER;
+----
+including the rows this connection may not see
+
+# The table is protected under its name: renamed, it would be left unprotected.
+statement error
+ALTER TABLE t RENAME TO t2;
+----
+the renamed table would be left unprotected
+
+# Row-level security on its own, with no policy at all, is protection too.
+statement ok
+CREATE TABLE locked (v INTEGER);
+
+statement ok
+CALL enable_rls('locked');
+
+statement error
+ALTER TABLE locked RENAME TO unlocked;
+----
+the renamed table would be left unprotected
+
+# The table the policy's subquery reads: not dropped, CASCADE or not, not renamed, not altered.
+statement error
+DROP TABLE acl.membership;
+----
+policy "member" on table memory.main.t depends on it
+
+statement error
+DROP TABLE acl.membership CASCADE;
+----
+policy "member" on table memory.main.t depends on it
+
+statement error
+ALTER TABLE acl.membership RENAME TO members;
+----
+policy "member" on table memory.main.t depends on it
+
+statement error
+ALTER TABLE acl.membership RENAME COLUMN member TO name;
+----
+policy "member" on table memory.main.t depends on it
+
+statement error
+ALTER TABLE acl.membership DROP COLUMN note;
+----
+policy "member" on table memory.main.t depends on it
+
+statement error
+CREATE OR REPLACE TABLE acl.membership AS SELECT 'alice' AS member, 'x' AS note;
+----
+policy "member" on table memory.main.t depends on it
+
+statement error
+DROP SCHEMA acl CASCADE;
+----
+policy "member" on table memory.main.t depends on it
+
+# A column added there under the name the policy uses unqualified would take it over: owner would
+# read the membership row's own column instead of the protected table's.
+statement error
+ALTER TABLE acl.membership ADD COLUMN owner VARCHAR DEFAULT 'bob';
+----
+which would take over the name "owner" in the policy
+
+statement ok
+ALTER TABLE acl.membership ADD COLUMN since DATE;
+
+query T
+SELECT string_agg(secret ORDER BY secret) FROM t;
+----
+mine
+
+# A view's or a macro's body is bound by DuckDB's rules each time it is used, temporary objects
+# first, so a policy may not rely on one.
+statement ok
+CREATE VIEW allowed AS SELECT 'bob' AS name;
+
+statement ok
+CREATE MACRO is_owner(x) AS x = 'bob';
+
+statement ok
+CREATE TABLE u (owner VARCHAR, code VARCHAR);
+
+statement ok
+INSERT INTO u VALUES ('bob', '5'), ('alice', '100');
+
+statement ok
+CALL enable_rls('u');
+
+statement error
+CALL create_policy('by_view', 'u', 'owner IN (SELECT name FROM allowed)');
+----
+uses the view 'allowed'
+
+statement error
+CALL create_policy('by_macro', 'u', 'is_owner(owner)');
+----
+uses the macro 'is_owner'
+
+statement ok
+CREATE MACRO owners() AS TABLE SELECT 'bob' AS name;
+
+statement error
+CREATE POLICY by_table_macro ON u USING (owner IN (SELECT name FROM owners()));
+----
+uses the macro 'owners'
+
+# Built-in macros are in the system catalog, where nothing can be created.
+statement ok
+CALL create_policy('by_owner', 'u', 'list_reverse([owner])[1] = ''bob''');
+
+# Types a policy names.
+statement ok
+CREATE TYPE level AS INTEGER;
+
+statement ok
+CALL create_policy('by_type', 'u', 'CAST(code AS level) < 50', permissive := false);
+
+query T
+SELECT string_agg(owner ORDER BY owner) FROM u;
+----
+bob
+
+statement error
+DROP TYPE level;
+----
+policy "by_type" on table memory.main.u depends on it
+
+statement error
+CREATE OR REPLACE TYPE level AS VARCHAR;
+----
+policy "by_type" on table memory.main.u depends on it
+
+# Bypass is about reading rows, not about the policies, which are kept and read by name.
+statement ok
+SET rls_bypass = true;
+
+statement error
+DROP TABLE acl.membership;
+----
+policy "member" on table memory.main.t depends on it
+
+statement error
+ALTER TABLE t RENAME TO t2;
+----
+the renamed table would be left unprotected
+
+# What a bypassing connection may see anyway, it may rewrite.
+statement ok
+ALTER TABLE t ALTER secret TYPE VARCHAR;
+
+statement ok
+SET rls_bypass = false;
+
+# A policy declared in the same transaction counts before it commits.
+statement ok
+CREATE TABLE fresh (name VARCHAR);
+
+statement ok
+BEGIN;
+
+statement ok
+CALL create_policy('fresh_member', 'u', 'owner IN (SELECT name FROM fresh)');
+
+statement error
+DROP TABLE fresh;
+----
+policy "fresh_member" on table memory.main.u depends on it
+
+statement ok
+ROLLBACK;
+
+statement ok
+DROP TABLE fresh;
+
+# Once the policy is gone, so is what it held in place.
+statement ok
+CALL drop_policy('member', 't');
+
+statement ok
+ALTER TABLE acl.membership ADD COLUMN owner VARCHAR;
+
+statement ok
+DROP TABLE acl.membership;
+
+statement ok
+ALTER TABLE t DROP COLUMN owner;
+
+# Dropping a protected table is still allowed: its policies are kept under its name, and a table
+# created under it again is protected by them, writes included.
+statement ok
+DROP TABLE u;
+
+statement ok
+CREATE TABLE u (owner VARCHAR, code VARCHAR);
+
+statement error
+INSERT INTO u VALUES ('alice', '100');
+----
+violates row-level security policy
+
+statement ok
+SET rls_bypass = true;
+
+statement ok
+INSERT INTO u VALUES ('bob', '5'), ('alice', '100');
+
+statement ok
+SET rls_bypass = false;
+
+query T
+SELECT string_agg(owner ORDER BY owner) FROM u;
+----
+bob
