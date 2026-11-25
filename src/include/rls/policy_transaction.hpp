@@ -88,6 +88,12 @@ private:
 	void ReleasePolicyChange(ClientContext &context);
 
 	vector<RLSOperation> pending;
+	//! Policy expressions as RLSQualifyPolicyExpression rewrote them for the query in progress, keyed
+	//! by database, schema and the recorded text. Cleared at QueryBegin, since what an unqualified
+	//! name of a policy recorded before qualification resolves to can change between queries.
+	unordered_map<string, string> qualified_expressions;
+	//! The recorded expression with every catalog name in it qualified; see rls/policy_qualify.hpp.
+	const string &QualifiedExpression(ClientContext &context, const RLSTableKey &key, const string &expression);
 	//! Whether a table is protected from this connection, which already accounts for bypass. Reads
 	//! may_bypass, so QueryBegin has to have answered it first.
 	bool TablesProtected(ClientContext &context);

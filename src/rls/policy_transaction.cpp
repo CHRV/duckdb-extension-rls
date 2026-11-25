@@ -4,12 +4,14 @@
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/exception/transaction_exception.hpp"
 #include "duckdb/common/string_util.hpp"
+#include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/client_config.hpp"
 #include "duckdb/main/config.hpp"
 #include "duckdb/main/settings.hpp"
 #include "duckdb/main/prepared_statement_data.hpp"
 #include "rls/bypass.hpp"
 #include "rls/policy_persistence.hpp"
+#include "rls/policy_qualify.hpp"
 
 namespace duckdb {
 
@@ -141,8 +143,33 @@ bool RLSTransactionState::TryGetEnabledState(ClientContext &context, const RLSTa
 	if (!known || !state.enabled) {
 		return false;
 	}
+	// A policy created by this build is stored qualified, and qualifying it again changes nothing.
+	// One recorded before that is qualified here, before anything binds it, so that no name in it is
+	// left for the connection's temp catalog or search_path to resolve.
+	for (auto &policy : state.policies) {
+		policy.using_expr = QualifiedExpression(context, key, policy.using_expr);
+		if (!policy.check_expr.empty()) {
+			policy.check_expr = QualifiedExpression(context, key, policy.check_expr);
+		}
+	}
 	result = std::move(state);
 	return true;
+}
+
+const string &RLSTransactionState::QualifiedExpression(ClientContext &context, const RLSTableKey &key,
+                                                       const string &expression) {
+	auto cache_key = to_string(key.catalog_oid) + '\0' + key.schema + '\0' + expression;
+	auto entry = qualified_expressions.find(cache_key);
+	if (entry != qualified_expressions.end()) {
+		return entry->second;
+	}
+	auto database = RLSFindDatabase(context, key.catalog_oid);
+	if (!database) {
+		throw CatalogException("Table '%s' does not exist", RLSTableKeyName(context, key));
+	}
+	auto qualified = RLSQualifyPolicyExpression(context, expression, database->GetCatalog(), key.schema,
+	                                            RLSNameResolution::RECORDED);
+	return qualified_expressions.emplace(std::move(cache_key), std::move(qualified)).first->second;
 }
 
 vector<pair<RLSTableKey, RLSTableState>> RLSTransactionState::List(ClientContext &context) {
@@ -202,6 +229,7 @@ void RLSTransactionState::QueryBegin(ClientContext &context) {
 	// set lookup here, even though the store itself is shared and locked.
 	RLSLoadPersistedPolicies(context, catalog_memo);
 	enforcement_ran = false;
+	qualified_expressions.clear();
 	// A check being installed or removed is the moment a value this connection set for itself for
 	// rls_bypass stops meaning what it meant, in either direction: a leftover `true` would grant
 	// bypass under a newly installed check that reads the setting, and a leftover `false` would deny

@@ -365,9 +365,10 @@ connection's included: every other query keeps running, and `DETACH` is the way 
 | `expressions.test` | What a policy expression may contain |
 | `subqueries.test` | Subqueries in USING and in WITH CHECK, including correlated and nested RLS |
 | `join_condition_subqueries.test` | A query's subquery nested in another's operand in an outer join's condition |
+| `policy_name_resolution.test` | A policy's names against temp tables and macros, shadowing built-ins and operators, types, `search_path`, and a database attached under another alias |
 | `enforcement.test` | RETURNING, MERGE INTO / ON CONFLICT, per-scan commands, optimizer settings, PREPARE |
 | `optimizer_race.test` | The optimizer switched off and on from another connection while protected tables are read |
-| `optimizer_off/*.test` | Eighteen of the files above replayed with the optimizer off for every connection |
+| `optimizer_off/*.test` | Nineteen of the files above replayed with the optimizer off for every connection |
 | `bypass.test` | `rls_bypass` at session and global scope, and what it does and does not switch off |
 | `write_visibility.test` | A row the `SELECT` policies hide cannot be updated, deleted or returned |
 | `persistence.test` | Policies across a reopening, and what may not be done to the log |
@@ -490,6 +491,52 @@ read, a subquery reading another protected table sees that table's own policies.
 Aggregates, window functions, prepared parameters, and references to another table outside a
 subquery are refused when the policy is declared - as they are in PostgreSQL.
 
+### Names are resolved once, when the policy is created
+
+DuckDB looks an unqualified name up in the temp catalog first, then along the connection's
+`search_path`, then in the system catalog. Left as written, a policy would mean whatever its names
+resolve to for the connection running the query, and that connection can change them:
+`CREATE TEMP TABLE membership ...`, `CREATE MACRO lower(x) AS 'bob'` (a macro may take a built-in's
+name, and so may an operator: `CREATE TEMP MACRO "||"(a, b) ...`), a type of the same name in
+another schema, or simply `SET search_path`. Each of those widened what a policy granted.
+
+So every name in a policy - tables and views, functions, operators, window and table functions,
+types - is resolved when the policy is created and stored qualified, as PostgreSQL binds a policy
+to the objects it named at creation time:
+
+- A name is looked up in the protected table's own schema first, then in its database's default
+  schema, then along the creating connection's `search_path`, then in the system catalog - the
+  names a view stored next to the table would see, minus the temp catalog.
+- A name that resolves to a temporary object, or to nothing, is refused: a policy outlives the
+  connection that would own the object.
+- An object of the protected table's own database is stored as `schema.name`, and is only ever
+  looked for in that database, under whatever alias it is attached as this time: a file attached
+  as `a` today and `b` tomorrow keeps its policies, and another database attached as `a` cannot
+  stand in for it. An object of another database is stored as `database.schema.name`, which is
+  how a DuckDB view names it too.
+- A CTE the policy defines is its own name and is left alone.
+- `rls_policies()` shows what is stored, which says what the policy reads (`main.membership`),
+  except for built-ins, shown without `system.main` and with operators as operators, the way DuckDB
+  shows a view's SQL.
+
+A policy recorded by an earlier build, before names were qualified, is qualified each time it is
+read, against the table's own schema and its database's default schema only, never the reading
+connection's `search_path` or temp catalog, and with functions and types looked up among the
+built-ins first.
+
+What this does not reach:
+
+- **A view or a user macro** is refused in a policy: DuckDB binds its body each time it is used,
+  temp catalog first, and it can read a table dropped and created again under it, so what it returns
+  could change under the policy whatever the policy itself qualifies. Write what it does into the
+  policy, reading tables directly. Built-in macros, in the system catalog, are not affected. A policy
+  recorded before this, by an earlier build, keeps working - refusing it at query time would make
+  its table unreadable on upgrade - and is refused only if declared again.
+- **Names inside string arguments**, as in `query('SELECT ...')`, `query_table('t')` or
+  `nextval('s')`, are not names to the parser and are resolved when the query runs.
+- **A database another database's policy names by its alias** can be detached, and another one
+  attached under that alias in its place, as with a DuckDB view naming another database.
+
 ## Known gaps
 
 - **No users and no roles.** No `TO role` clause, no role hierarchy, and nothing that identifies a
@@ -568,6 +615,8 @@ and that a transaction changing no policy never takes the flag at all.
 those writes itself. It covers that a row this build does not understand still counts when the next
 sequence number is handed out, so a policy declared afterwards is not numbered before it; that a
 row with no sequence number reads as a damaged log rather than failing every query; that a
+policy recorded unqualified, as an earlier build wrote it, keeps its meaning against a macro
+taking a built-in's name, a temporary table and the connection's `search_path`; that a
 view where the log goes reads as no policies and refuses declaring one until it is dropped; and
 that a log table this build cannot read fences off the tables of its own database only, bypassing
 connections included, with `DETACH` as the way out.

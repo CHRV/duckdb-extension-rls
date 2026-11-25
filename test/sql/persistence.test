@@ -51,8 +51,8 @@ a2
 query IIII
 SELECT policy_name, permissive, command, using_expression FROM rls_policies() ORDER BY policy_name;
 ----
-no_drafts	false	SELECT	title NOT LIKE 'draft%'
-own_rows	true	ALL	owner = getvariable('app_user')
+no_drafts	false	SELECT	(title !~~ 'draft%')
+own_rows	true	ALL	("owner" = getvariable('app_user'))
 
 query II
 SELECT rls_enabled, policy_count FROM rls_tables() WHERE table_name = 'docs';

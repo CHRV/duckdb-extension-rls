@@ -14,6 +14,7 @@
 #include "duckdb/planner/expression/bound_function_expression.hpp"
 #include "rls/bypass.hpp"
 #include "rls/policy_persistence.hpp"
+#include "rls/policy_qualify.hpp"
 #include "rls/policy_store.hpp"
 #include "rls/policy_transaction.hpp"
 
@@ -40,15 +41,41 @@ static RLSTableKey ResolveKeyFromTableArgs(ClientContext &context, const vector<
 	return ResolveRLSTableKey(context, inputs[first_arg].ToString());
 }
 
-static const ColumnList &GetTableColumns(ClientContext &context, const RLSTableKey &key) {
+static TableCatalogEntry &GetTableEntry(ClientContext &context, const RLSTableKey &key) {
 	auto database = RLSFindDatabase(context, key.catalog_oid);
 	if (!database) {
 		throw CatalogException("Table '%s' does not exist", RLSTableKeyName(context, key));
 	}
-	auto entry = Catalog::GetEntry<TableCatalogEntry>(
+	return *Catalog::GetEntry<TableCatalogEntry>(
 	    context, QualifiedName(database->GetName(), Identifier(key.schema), Identifier(key.table)),
 	    OnEntryNotFound::THROW_EXCEPTION);
-	return entry->GetColumns();
+}
+
+//! Resolves every name in the policy's expressions the way the creating connection sees them, minus
+//! its temporary objects, and stores them qualified, so that no later connection's temp catalog or
+//! search_path can change what the policy grants. Then validates both against the table: a policy
+//! that cannot be bound must be rejected here - accepting it would leave the table unfiltered at
+//! query time.
+static void PreparePolicy(ClientContext &context, const RLSTableKey &key, RLSPolicy &policy) {
+	auto &table = GetTableEntry(context, key);
+	auto &catalog = table.ParentCatalog();
+	policy.using_expr =
+	    RLSQualifyPolicyExpression(context, policy.using_expr, catalog, key.schema, RLSNameResolution::AT_CREATION);
+	if (!policy.check_expr.empty()) {
+		policy.check_expr =
+		    RLSQualifyPolicyExpression(context, policy.check_expr, catalog, key.schema, RLSNameResolution::AT_CREATION);
+	}
+	// Validated in the form enforcement binds, which names the database under its current alias.
+	auto &columns = table.GetColumns();
+	auto bound_form = [&](const string &expression) {
+		return RLSQualifyPolicyExpression(context, expression, catalog, key.schema, RLSNameResolution::RECORDED);
+	};
+	policy.has_subquery =
+	    BindRLSExpression(context, bound_form(policy.using_expr), key.table, columns, true).has_subquery;
+	if (!policy.check_expr.empty()) {
+		policy.check_has_subquery =
+		    BindRLSExpression(context, bound_form(policy.check_expr), key.table, columns, true).has_subquery;
+	}
 }
 
 //! Every management function returns a single boolean row, so they share this state.
@@ -160,15 +187,7 @@ static unique_ptr<FunctionData> CreatePolicyBind(ClientContext &context, TableFu
 		}
 	}
 
-	// Validate both expressions against the real table schema now. A policy that cannot be bound
-	// must be rejected here - accepting it would leave the table unfiltered at query time.
-	auto &columns = GetTableColumns(context, result->key);
-	auto bound_using = BindRLSExpression(context, result->policy.using_expr, result->key.table, columns, true);
-	result->policy.has_subquery = bound_using.has_subquery;
-	if (!result->policy.check_expr.empty()) {
-		auto bound_check = BindRLSExpression(context, result->policy.check_expr, result->key.table, columns, true);
-		result->policy.check_has_subquery = bound_check.has_subquery;
-	}
+	PreparePolicy(context, result->key, result->policy);
 
 	AddSuccessColumn(return_types, names);
 	return std::move(result);
@@ -239,13 +258,7 @@ static unique_ptr<FunctionData> CreatePolicyStatementBind(ClientContext &context
 	result->policy.permissive = BooleanValue::Get(input.inputs[4]);
 	result->policy.command = RLSCommandFromString(input.inputs[5].ToString());
 
-	auto &columns = GetTableColumns(context, result->key);
-	auto bound_using = BindRLSExpression(context, result->policy.using_expr, result->key.table, columns, true);
-	result->policy.has_subquery = bound_using.has_subquery;
-	if (!result->policy.check_expr.empty()) {
-		auto bound_check = BindRLSExpression(context, result->policy.check_expr, result->key.table, columns, true);
-		result->policy.check_has_subquery = bound_check.has_subquery;
-	}
+	PreparePolicy(context, result->key, result->policy);
 
 	AddSuccessColumn(return_types, names);
 	return std::move(result);
@@ -381,8 +394,10 @@ static unique_ptr<GlobalTableFunctionState> RLSPoliciesInit(ClientContext &conte
 		for (auto &policy : listed.state.policies) {
 			state->rows.push_back({Value(listed.database_name), Value(key.schema), Value(key.table), Value(policy.name),
 			                       Value::BOOLEAN(policy.permissive), Value(RLSCommandToString(policy.command)),
-			                       Value(policy.using_expr),
-			                       policy.check_expr.empty() ? Value(LogicalType::VARCHAR) : Value(policy.check_expr)});
+			                       Value(RLSDisplayPolicyExpression(context, policy.using_expr)),
+			                       policy.check_expr.empty()
+			                           ? Value(LogicalType::VARCHAR)
+			                           : Value(RLSDisplayPolicyExpression(context, policy.check_expr))});
 		}
 	}
 	return std::move(state);

@@ -46,7 +46,7 @@ int main() {
 
 		auto surviving = setup.Query("SELECT using_expression FROM rls_policies() WHERE policy_name = 'p'");
 		Check("the surviving policy is A's, not B's",
-		      !surviving->HasError() && surviving->GetValue(0, 0).ToString() == "owner = 'alice'");
+		      !surviving->HasError() && surviving->GetValue(0, 0).ToString() == "(\"owner\" = 'alice')");
 
 		auto rows = setup.Query("SELECT count(*) FROM t");
 		Check("and the table is actually filtered by it",

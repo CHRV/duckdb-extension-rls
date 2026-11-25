@@ -1,0 +1,456 @@
+# name: test/sql/policy_name_resolution.test
+# description: The names in a policy mean what they meant when it was created, whatever the connection reading it has created or set since
+# group: [sql]
+
+require rls
+
+statement ok
+CREATE TABLE users (name VARCHAR);
+
+statement ok
+INSERT INTO users VALUES ('bob');
+
+statement ok
+CREATE TABLE t (owner VARCHAR, secret VARCHAR);
+
+statement ok
+INSERT INTO t VALUES ('bob', 'mine'), ('alice', 'hers');
+
+statement ok
+CALL enable_rls('t');
+
+statement ok
+CALL create_policy('member', 't', 'owner IN (SELECT name FROM users)');
+
+statement ok
+CREATE TABLE f (owner VARCHAR, secret VARCHAR);
+
+statement ok
+INSERT INTO f VALUES ('bob', 'mine'), ('alice', 'hers');
+
+statement ok
+CALL enable_rls('f');
+
+statement ok
+CALL create_policy('lowered', 'f', 'lower(owner) || '''' = ''bob''');
+
+query T
+SELECT string_agg(secret ORDER BY secret) FROM t;
+----
+mine
+
+# Every name is stored qualified, which rls_policies() shows, so it is plain to see what the policy
+# reads. An object of the table's own database is named by its schema, since the database's alias
+# is whatever it is attached under. Built-ins are stored as system.main ones; that part is left out
+# of the display, as DuckDB leaves it out of a view's SQL.
+query T
+SELECT using_expression FROM rls_policies() WHERE policy_name = 'member';
+----
+("owner" = ANY(SELECT "name" FROM main.users))
+
+query T
+SELECT using_expression FROM rls_policies() WHERE policy_name = 'lowered';
+----
+((lower("owner") || '') = 'bob')
+
+# A temporary table of the same name is first in DuckDB's search order; the policy does not look there.
+statement ok
+CREATE TEMP TABLE users (name VARCHAR);
+
+statement ok
+INSERT INTO temp.users VALUES ('alice');
+
+query T
+SELECT string_agg(secret ORDER BY secret) FROM t;
+----
+mine
+
+statement ok
+DROP TABLE temp.users;
+
+# Nor does it follow the connection's search_path.
+statement ok
+CREATE SCHEMA s;
+
+statement ok
+CREATE TABLE s.users (name VARCHAR);
+
+statement ok
+INSERT INTO s.users VALUES ('alice');
+
+statement ok
+SET search_path = 's,main';
+
+query T
+SELECT string_agg(secret ORDER BY secret) FROM t;
+----
+mine
+
+statement ok
+RESET search_path;
+
+# A macro can take the name of a built-in, from the temp catalog, the main schema or a schema on the
+# search_path, and so can an operator. Each would make every owner read as 'bob'.
+statement ok
+CREATE TEMP MACRO lower(x) AS 'bob';
+
+query T
+SELECT string_agg(secret ORDER BY secret) FROM f;
+----
+mine
+
+statement ok
+DROP MACRO temp.lower;
+
+statement ok
+CREATE MACRO lower(x) AS 'bob';
+
+query T
+SELECT string_agg(secret ORDER BY secret) FROM f;
+----
+mine
+
+statement ok
+DROP MACRO main.lower;
+
+statement ok
+CREATE MACRO s.lower(x) AS 'bob';
+
+statement ok
+SET search_path = 's,main';
+
+query T
+SELECT string_agg(secret ORDER BY secret) FROM f;
+----
+mine
+
+statement ok
+RESET search_path;
+
+statement ok
+CREATE TEMP MACRO "||"(a, b) AS 'bob';
+
+query T
+SELECT string_agg(secret ORDER BY secret) FROM f;
+----
+mine
+
+statement ok
+DROP MACRO temp."||";
+
+# Types are names too. Compared as VARCHAR, '100' sorts before '50'.
+statement ok
+CREATE TYPE level AS INTEGER;
+
+statement ok
+CREATE TABLE graded (code VARCHAR, secret VARCHAR);
+
+statement ok
+INSERT INTO graded VALUES ('5', 'open'), ('100', 'closed');
+
+statement ok
+CALL enable_rls('graded');
+
+statement ok
+CALL create_policy('low_only', 'graded', 'CAST(code AS level) < CAST(''50'' AS level)');
+
+statement ok
+CREATE TYPE s.level AS VARCHAR;
+
+statement ok
+SET search_path = 's,main';
+
+query T
+SELECT string_agg(secret ORDER BY secret) FROM main.graded;
+----
+open
+
+statement ok
+RESET search_path;
+
+# A name is resolved the way the creating connection saw it, so a policy created with s on the
+# search_path keeps reading s.users once it is gone from it.
+statement ok
+CREATE TABLE u (owner VARCHAR, secret VARCHAR);
+
+statement ok
+INSERT INTO u VALUES ('bob', 'mine'), ('alice', 'hers');
+
+statement ok
+CALL enable_rls('u');
+
+statement ok
+CREATE TABLE s.allowed (name VARCHAR);
+
+statement ok
+INSERT INTO s.allowed VALUES ('alice');
+
+statement ok
+SET search_path = 's,main';
+
+statement ok
+CALL create_policy('from_s', 'main.u', 'owner IN (SELECT name FROM allowed)');
+
+statement ok
+RESET search_path;
+
+query T
+SELECT string_agg(secret ORDER BY secret) FROM u;
+----
+hers
+
+# A temporary object outlives nothing, so a policy cannot rely on one.
+statement ok
+CREATE TEMP TABLE scratch (name VARCHAR);
+
+statement error
+CALL create_policy('temp_table', 'u', 'owner IN (SELECT name FROM scratch)');
+----
+cannot rely on temporary objects
+
+statement error
+CALL create_policy('temp_table', 'u', 'owner IN (SELECT name FROM temp.main.scratch)');
+----
+cannot rely on temporary objects
+
+statement ok
+CREATE TEMP MACRO only_temp(x) AS x;
+
+statement error
+CALL create_policy('temp_macro', 'u', 'only_temp(owner) = ''bob''');
+----
+cannot rely on temporary objects
+
+# A CTE is a name the policy defines for itself, and is left alone.
+statement ok
+CREATE TABLE v (owner VARCHAR, secret VARCHAR);
+
+statement ok
+INSERT INTO v VALUES ('bob', 'mine'), ('alice', 'hers');
+
+statement ok
+CALL enable_rls('v');
+
+statement ok
+CALL create_policy('cte', 'v', 'owner IN (WITH users AS (SELECT ''alice'' AS name) SELECT name FROM users)');
+
+query T
+SELECT string_agg(secret ORDER BY secret) FROM v;
+----
+hers
+
+# The statement form goes through the same resolution.
+statement ok
+CREATE TABLE w (owner VARCHAR, secret VARCHAR);
+
+statement ok
+INSERT INTO w VALUES ('bob', 'mine'), ('alice', 'hers');
+
+statement ok
+ALTER TABLE w ENABLE ROW LEVEL SECURITY;
+
+statement ok
+CREATE POLICY stmt ON w USING (upper(owner) = 'BOB');
+
+statement ok
+CREATE TEMP MACRO upper(x) AS 'BOB';
+
+query T
+SELECT string_agg(secret ORDER BY secret) FROM w;
+----
+mine
+
+statement ok
+DROP MACRO temp.upper;
+
+# Writes are checked with the same names: a WITH CHECK that a temp macro could satisfy for any row.
+statement ok
+CALL create_policy('w_insert', 'w', 'true', command := 'insert', with_check := 'upper(owner) = ''BOB''');
+
+statement ok
+CREATE TEMP MACRO upper(x) AS 'BOB';
+
+statement error
+INSERT INTO w VALUES ('alice', 'forged');
+----
+row-level security
+
+statement ok
+DROP MACRO temp.upper;
+
+# Qualifying every name must not refuse what a policy could say before. Each of these is true for
+# the one row, so the restrictive policies leave it visible.
+statement ok
+CREATE TYPE mood AS ENUM ('a', 'b');
+
+statement ok
+CREATE TABLE forms (id INTEGER, owner VARCHAR, tags VARCHAR[], s STRUCT(a INTEGER), m MAP(VARCHAR, INTEGER), ts TIMESTAMP, d DECIMAL(10, 2));
+
+statement ok
+INSERT INTO forms VALUES (1, 'bob', ['a', 'b'], {'a': 1}, MAP {'k': 1}, TIMESTAMP '2024-01-02 03:04:05', 1.5);
+
+statement ok
+CALL enable_rls('forms');
+
+statement ok
+CALL create_policy('base', 'forms', 'true');
+
+statement ok
+CALL create_policy('form_1', 'forms', 'CAST(s AS STRUCT(a BIGINT)).a = 1', permissive := false);
+
+statement ok
+CALL create_policy('form_2', 'forms', 'CAST(m AS MAP(VARCHAR, BIGINT))[''k''] = 1', permissive := false);
+
+statement ok
+CALL create_policy('form_3', 'forms', 'CAST(tags AS mood[])[1] = ''a''', permissive := false);
+
+statement ok
+CALL create_policy('form_4', 'forms', 'd::DECIMAL(12,3) > 1 AND d::VARCHAR = ''1.50''', permissive := false);
+
+statement ok
+CALL create_policy('form_5', 'forms', 'owner IN (SELECT unnest([''bob'']))', permissive := false);
+
+statement ok
+CALL create_policy('form_6', 'forms', 'owner IN (SELECT * FROM unnest([''bob'']))', permissive := false);
+
+statement ok
+CALL create_policy('form_7', 'forms', 'id IN (SELECT * FROM range(5))', permissive := false);
+
+statement ok
+CALL create_policy('form_8', 'forms', 'EXTRACT(year FROM ts) = 2024', permissive := false);
+
+statement ok
+CALL create_policy('form_9', 'forms', 'SUBSTRING(owner FROM 1 FOR 2) = ''bo''', permissive := false);
+
+statement ok
+CALL create_policy('form_10', 'forms', 'owner LIKE ''b!%'' ESCAPE ''!'' OR owner ILIKE ''B%''', permissive := false);
+
+statement ok
+CALL create_policy('form_11', 'forms', 'list_transform(tags, lambda t: upper(t))[1] = ''A''', permissive := false);
+
+statement ok
+CALL create_policy('form_12', 'forms', 'id IN (WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r)', permissive := false);
+
+statement ok
+CALL create_policy('form_13', 'forms', 'owner IN (SELECT name FROM users UNION SELECT ''x'' EXCEPT SELECT ''y'')', permissive := false);
+
+statement ok
+CALL create_policy('form_14', 'forms', 'owner IN (SELECT name FROM users a JOIN users b USING (name))', permissive := false);
+
+statement ok
+CALL create_policy('form_15', 'forms', 's.a = 1 AND tags[1] = ''a'' AND m[''k''] = 1', permissive := false);
+
+statement ok
+CALL create_policy('form_16', 'forms', 'COALESCE(owner, ''x'') = ''bob'' AND NULLIF(owner, ''x'') IS NOT NULL', permissive := false);
+
+statement ok
+CALL create_policy('form_17', 'forms', 'owner SIMILAR TO ''b.*'' AND owner ^@ ''b''', permissive := false);
+
+statement ok
+CALL create_policy('form_18', 'forms', '[id] && [1] AND {''a'': id}.a = 1 AND row(id, owner) IS NOT NULL', permissive := false);
+
+statement ok
+CALL create_policy('form_19', 'forms', 'EXISTS (SELECT 1 FROM users WHERE name = owner)', permissive := false);
+
+statement ok
+CALL create_policy('form_20', 'forms', 'owner IN (SELECT name FROM users QUALIFY row_number() OVER (ORDER BY name) = 1)', permissive := false);
+
+statement ok
+CALL create_policy('form_21', 'forms', 'TRY_CAST(owner AS INTEGER) IS NULL', permissive := false);
+
+statement ok
+CALL create_policy('form_22', 'forms', 'owner COLLATE NOCASE = ''BOB''', permissive := false);
+
+query I
+SELECT count(*) FROM forms;
+----
+1
+
+# A database is attached under whatever alias it is given this time, so the names a policy stores for
+# its own database do not carry one, and another database taking the old alias cannot stand in.
+statement ok
+ATTACH '{TEST_DIR}/name_resolution_a.db' AS a;
+
+statement ok
+CREATE TABLE a.users (name VARCHAR);
+
+statement ok
+INSERT INTO a.users VALUES ('bob');
+
+statement ok
+CREATE TABLE a.t (owner VARCHAR, secret VARCHAR);
+
+statement ok
+INSERT INTO a.t VALUES ('bob', 'mine'), ('alice', 'hers');
+
+statement ok
+CALL enable_rls('a.main.t');
+
+statement ok
+CALL create_policy('member', 'a.main.t', 'owner IN (SELECT name FROM users)');
+
+query T
+SELECT using_expression FROM rls_policies() WHERE database_name = 'a';
+----
+("owner" = ANY(SELECT "name" FROM main.users))
+
+statement ok
+DETACH a;
+
+statement ok
+ATTACH '{TEST_DIR}/name_resolution_impostor.db' AS a;
+
+statement ok
+CREATE TABLE a.users (name VARCHAR);
+
+statement ok
+INSERT INTO a.users VALUES ('alice');
+
+statement ok
+ATTACH '{TEST_DIR}/name_resolution_a.db' AS renamed;
+
+query T
+SELECT string_agg(secret ORDER BY secret) FROM renamed.t;
+----
+mine
+
+# A schema of the policy's own database is never taken for a database of the same name.
+statement ok
+CREATE SCHEMA renamed.acl;
+
+statement ok
+CREATE TABLE renamed.acl.members (name VARCHAR);
+
+statement ok
+INSERT INTO renamed.acl.members VALUES ('bob');
+
+statement ok
+CREATE TABLE renamed.t2 (owner VARCHAR, secret VARCHAR);
+
+statement ok
+INSERT INTO renamed.t2 VALUES ('bob', 'mine'), ('alice', 'hers');
+
+statement ok
+CALL enable_rls('renamed.main.t2');
+
+statement ok
+CALL create_policy('acl_member', 'renamed.main.t2', 'owner IN (SELECT name FROM acl.members)');
+
+query T
+SELECT using_expression FROM rls_policies() WHERE policy_name = 'acl_member';
+----
+("owner" = ANY(SELECT "name" FROM acl.members))
+
+statement ok
+ATTACH '{TEST_DIR}/name_resolution_acl.db' AS acl;
+
+statement ok
+CREATE TABLE acl.main.members (name VARCHAR);
+
+statement ok
+INSERT INTO acl.main.members VALUES ('alice');
+
+query T
+SELECT string_agg(secret ORDER BY secret) FROM renamed.t2;
+----
+mine

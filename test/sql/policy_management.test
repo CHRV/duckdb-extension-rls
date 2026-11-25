@@ -68,7 +68,7 @@ does not exist
 query IIIIII
 SELECT schema_name, table_name, policy_name, permissive, command, using_expression FROM rls_policies();
 ----
-main	t	dept_10	true	ALL	dept = 10
+main	t	dept_10	true	ALL	(dept = 10)
 
 # Named parameters are recorded and reported back.
 statement ok
@@ -77,7 +77,7 @@ CALL create_policy('checked', 't', 'id > 0', permissive=false, command='UPDATE',
 query IIII
 SELECT policy_name, permissive, command, with_check_expression FROM rls_policies() ORDER BY policy_name;
 ----
-checked	false	UPDATE	dept = 10
+checked	false	UPDATE	(dept = 10)
 dept_10	true	ALL	NULL
 
 statement error

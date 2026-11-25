@@ -43,8 +43,8 @@ SELECT id FROM docs ORDER BY id;
 query IIII
 SELECT policy_name, permissive, command, using_expression FROM rls_policies() ORDER BY policy_name;
 ----
-only_10	false	ALL	dept = 10
-own_rows	true	ALL	owner = getvariable('app_user')
+only_10	false	ALL	(dept = 10)
+own_rows	true	ALL	("owner" = getvariable('app_user'))
 
 statement ok
 ALTER TABLE docs DISABLE ROW LEVEL SECURITY;
@@ -91,9 +91,9 @@ CREATE POLICY literals ON docs USING ("odd name" = 'a);b' AND dept = 1);
 query III
 SELECT schema_name, policy_name, using_expression FROM rls_policies() WHERE policy_name IN ('qualified', 'quoted name', 'literals') ORDER BY policy_name;
 ----
-main	literals	"odd name" = 'a);b' AND dept = 1
-s	qualified	dept = 10
-main	quoted name	dept IN (10, 20) OR dept = coalesce(dept, 0)
+main	literals	(("odd name" = 'a);b') AND (dept = 1))
+s	qualified	(dept = 10)
+main	quoted name	((dept IN (10, 20)) OR (dept = COALESCE(dept, 0)))
 
 # FOR INSERT with only WITH CHECK: the check expression is used for visibility too, as in
 # PostgreSQL.
@@ -109,7 +109,7 @@ CREATE POLICY writes ON w FOR INSERT WITH CHECK (dept = 10);
 query III
 SELECT policy_name, using_expression, with_check_expression FROM rls_policies() WHERE table_name = 'w';
 ----
-writes	dept = 10	dept = 10
+writes	(dept = 10)	(dept = 10)
 
 statement error
 INSERT INTO w VALUES (1, 20);

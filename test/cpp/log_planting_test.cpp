@@ -94,6 +94,47 @@ int main() {
 
 	RemoveDatabase(path);
 
+	printf("\n-- a policy recorded by an earlier build, unqualified, keeps meaning what it meant\n");
+	const char *recorded_path = "duckdb_unittest_tempdir/rls_log_planting_recorded.db";
+	RemoveDatabase(recorded_path);
+	{
+		DuckDB db(recorded_path);
+		Connection setup(db);
+		Succeeds(setup, "CREATE TABLE t (id INTEGER, owner VARCHAR)");
+		Succeeds(setup, "INSERT INTO t VALUES (1, 'alice'), (2, 'bob')");
+		Succeeds(setup, "CREATE TABLE t2 AS SELECT * FROM t");
+		Succeeds(setup, "CREATE TABLE allowed (name VARCHAR)");
+		Succeeds(setup, "INSERT INTO allowed VALUES ('alice')");
+		Succeeds(setup, "CALL enable_rls('t')");
+		Succeeds(setup, "CALL enable_rls('t2')");
+	}
+	{
+		auto db = OpenWithoutRLS(recorded_path);
+		Connection plain(*db);
+		Check("policies written the way an earlier build wrote them go in",
+		      Succeeds(plain, "INSERT INTO __rls.policy_log (seq, operation, schema_name, table_name, policy_name, "
+		                      "using_expression, permissive, command, has_subquery, check_has_subquery) VALUES "
+		                      "(1000, 'ADD_POLICY', 'main', 't', 'own', 'lower(owner) = ''alice''', true, 'ALL', "
+		                      "false, false), "
+		                      "(1001, 'ADD_POLICY', 'main', 't2', 'listed', 'owner IN (SELECT name FROM allowed)', "
+		                      "true, 'ALL', true, false)"));
+	}
+	{
+		DuckDB db(recorded_path);
+		Connection con(db);
+		Check("they are in force", VisibleRows(con) == 1 && Count(con, "SELECT count(*) FROM t2") == 1);
+		Succeeds(con, "CREATE MACRO lower(x) AS 'alice'");
+		Check("a macro created since does not take the built-in's place", VisibleRows(con) == 1);
+		Succeeds(con, "CREATE TEMP TABLE allowed (name VARCHAR)");
+		Succeeds(con, "INSERT INTO temp.allowed VALUES ('bob')");
+		Check("nor does a temporary table", Count(con, "SELECT count(*) FROM t2 WHERE owner = 'bob'") == 0);
+		Succeeds(con, "CREATE SCHEMA s");
+		Succeeds(con, "CREATE TABLE s.allowed AS SELECT 'bob' AS name");
+		Succeeds(con, "SET search_path = 's,main'");
+		Check("nor the connection's search_path", Count(con, "SELECT count(*) FROM main.t2 WHERE owner = 'bob'") == 0);
+	}
+	RemoveDatabase(recorded_path);
+
 	// Whatever sits where the log goes, the damage stays inside that database.
 	const char *view_path = "duckdb_unittest_tempdir/rls_log_planting_view.db";
 	const char *table_path = "duckdb_unittest_tempdir/rls_log_planting_table.db";
