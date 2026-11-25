@@ -25,6 +25,12 @@ public:
 	//! connection may bypass, since bypass is answered here rather than by skipping enforcement
 	//! outright. The log is the one exception: it always comes back enabled, bypass or not.
 	bool TryGetEnabledState(ClientContext &context, const RLSTableKey &key, RLSTableState &result);
+	//! The same for the table a plan reads or writes, which also follows a rename this transaction's
+	//! catalog snapshot predates; see RLSPolicyStore::TryGetState.
+	bool TryGetEnabledState(ClientContext &context, TableCatalogEntry &table, RLSTableState &result);
+	//! Records that this transaction renamed a table its policies were carried across with, for the
+	//! store to remember once it commits.
+	void RecordRename(RLSRename rename);
 	//! Every known table, with pending changes applied, for introspection.
 	vector<pair<RLSTableKey, RLSTableState>> List(ClientContext &context);
 
@@ -77,7 +83,9 @@ public:
 
 private:
 	//! State of a table including pending changes, whether or not RLS is enabled on it.
-	RLSTableState VisibleState(ClientContext &context, const RLSTableKey &key, bool &known);
+	RLSTableState VisibleState(ClientContext &context, const RLSTableKey &key, bool &known,
+	                           idx_t table_oid = DConstants::INVALID_INDEX);
+	bool TryGetEnabledState(ClientContext &context, const RLSTableKey &key, idx_t table_oid, RLSTableState &result);
 	//! Whether any table is protected, counting what this transaction has not committed yet.
 	bool AnyTableProtected(ClientContext &context);
 	//! Releases the policy-change lock if this transaction holds it; a no-op otherwise. Called from
@@ -88,6 +96,7 @@ private:
 	void ReleasePolicyChange(ClientContext &context);
 
 	vector<RLSOperation> pending;
+	vector<RLSRename> pending_renames;
 	//! Policy expressions as RLSQualifyPolicyExpression rewrote them for the query in progress, keyed
 	//! by database, schema and the recorded text. Cleared at QueryBegin, since what an unqualified
 	//! name of a policy recorded before qualification resolves to can change between queries.

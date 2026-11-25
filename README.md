@@ -366,11 +366,13 @@ connection's included: every other query keeps running, and `DETACH` is the way 
 | `subqueries.test` | Subqueries in USING and in WITH CHECK, including correlated and nested RLS |
 | `join_condition_subqueries.test` | A query's subquery nested in another's operand in an outer join's condition |
 | `policy_dependencies.test` | What a policy reads cannot be dropped, redefined or taken over by an added column, bypass or not; no views or user macros |
+| `policy_rename.test` | Renaming a protected table, a table a policy reads, or a column, carries the policies across; `EXPLAIN`, `ROLLBACK`, reopening |
+| `rename_race.test` | A table renamed back and forth from one connection, read under both names from others |
 | `policy_barrier.test` | An error a query's own expression raises cannot report a hidden value; the secure-view boundary |
 | `policy_name_resolution.test` | A policy's names against temp tables and macros, shadowing built-ins and operators, types, `search_path`, and a database attached under another alias |
 | `enforcement.test` | RETURNING, MERGE INTO / ON CONFLICT, per-scan commands, optimizer settings, PREPARE |
 | `optimizer_race.test` | The optimizer switched off and on from another connection while protected tables are read |
-| `optimizer_off/*.test` | Twenty-one of the files above replayed with the optimizer off for every connection |
+| `optimizer_off/*.test` | Twenty-two of the files above replayed with the optimizer off for every connection |
 | `bypass.test` | `rls_bypass` at session and global scope, and what it does and does not switch off |
 | `write_visibility.test` | A row the `SELECT` policies hide cannot be updated, deleted or returned |
 | `persistence.test` | Policies across a reopening, and what may not be done to the log |
@@ -577,20 +579,56 @@ applies.
 
 | Statement | Refused when |
 | --- | --- |
-| `ALTER TABLE ... DROP COLUMN`, `RENAME COLUMN`, `ALTER ... TYPE`, struct field changes | a policy of the table reads that column, directly or from inside its subquery |
+| `ALTER TABLE ... DROP COLUMN`, `ALTER ... TYPE`, struct field changes | a policy of the table reads that column, directly or from inside its subquery |
 | `ALTER TABLE ... ALTER ... TYPE` on any column | row-level security is enabled on the table and the connection may not bypass: the rewrite reads and writes every row, and a failed conversion reports the value |
-| `ALTER TABLE ... RENAME TO` | row-level security is enabled on the table or it holds policies, which are kept under its name |
-| `DROP`, `CREATE OR REPLACE`, `ALTER` (rename, columns, overloads) of a table, function or type | a policy reads, calls or casts to it - whole-object, as DuckDB does for a trigger body |
+| `DROP`, `CREATE OR REPLACE`, `ALTER` (columns, overloads) of a table, function or type | a policy reads, calls or casts to it - whole-object, as DuckDB does for a trigger body |
+| `ALTER TABLE ... RENAME COLUMN` of a table another table's policy reads | always: that policy names the column inside a subquery |
 | `ALTER TABLE ... ADD COLUMN` on a table a policy reads | the new name is one the policy uses unqualified: `m.member = owner` would read `m.owner` |
 | `DROP SCHEMA ... CASCADE` | it holds something a policy of a table outside it reads |
 
 Columns no policy reads stay free, as does `ADD COLUMN` under any other name, `SET DEFAULT` and the
-like. These apply to bypassing connections too: bypass is about reading rows, and what is kept
-here is the policies, which are stored and read by name. `drop_policy()` releases what a policy held.
+like, and renames are followed rather than refused (below). These apply to bypassing connections
+too: bypass is about reading rows, and what is kept here is the policies, which are stored and read
+by name. `drop_policy()` releases what a policy held.
 
 A `DROP`, `ALTER` or `CREATE` prepared through the API is planned again when it is executed, once
 row-level security keeps anything at all, so these checks see the policies as they are then -
 for a bypassing connection too, which otherwise replays its prepared plans as they are.
+
+### Renames carry the policies across
+
+PostgreSQL lets a protected table, a table a policy reads and their columns be renamed, because a
+policy points at oids and column numbers. Here policies are kept by name, so a rename moves them:
+
+- **A protected table renamed** has its policies, and row-level security itself, filed under the
+  new name, and its own name in them rewritten (`t.note` becomes `t2.note`). The old name is
+  released: a table created under it afterwards is not protected by anything.
+- **A table a policy reads, renamed,** is rewritten in the policy with the name it was read
+  by kept as an alias, so every column reference still binds: `FROM main.acl` becomes
+  `FROM main.allowed AS acl`.
+- **A column of a protected table, renamed,** is rewritten where nothing but the protected table can
+  be meant: outside every subquery, the left side of `IN` included. Named inside a subquery, a bare
+  name could be the subquery's own table's, so that rename is refused instead of guessed at, as is
+  renaming a column of a table another table's policy reads.
+
+The rewritten policies are bound again against the catalog as the rename left it, and must read the
+very same columns as before, or the statement fails and the rename with it. It all happens when the
+`ALTER` runs, in its transaction: the statement's plan is replaced by one that performs the `ALTER`
+and then re-files the policies, so an `EXPLAIN`, or a statement prepared and never executed, moves
+nothing, while `EXPLAIN ANALYZE` does. The log records it with the operations it already has -
+policies dropped under one name and added under the other - which a build that predates renames
+replays correctly.
+
+Two moments needed closing. DuckDB tells the extension a transaction committed only after the
+storage commit, so another connection can see the table under its new name for an instant before
+its policies are filed there: until they are, that name reads as deny-all. And the catalog is
+versioned while the policy store is not, so a transaction that began before the rename still finds
+the table under its old name: the store remembers which table left, by its catalog oid, and a scan
+of that same table under the old name follows its policies to the new one. `rename_race.test`
+renames a table back and forth while other connections read it under both names.
+
+Renaming onto a name where row-level security still keeps state - a table dropped there kept its
+policies - is refused, since the two sets would merge.
 
 Two differences from PostgreSQL remain. A protected table can still be dropped, and keeps its
 policies under its name, so a table created under it again is protected (see *Known gaps*); and a
@@ -650,7 +688,7 @@ is the safe direction.
 
 ```sh
 make test        # the sqllogictest suite
-make test_cpp    # the C++ tests: test_bypass, test_first_query, test_policy_race, test_log_planting
+make test_cpp    # the C++ tests: test_bypass, test_first_query, test_policy_race, test_log_planting, test_prepared_ddl
 ```
 
 The four C++ tests build against the release library and run as standalone programs, rather than
@@ -685,3 +723,7 @@ taking a built-in's name, a temporary table and the connection's `search_path`; 
 view where the log goes reads as no policies and refuses declaring one until it is dropped; and
 that a log table this build cannot read fences off the tables of its own database only, bypassing
 connections included, with `DETACH` as the way out.
+
+`test_prepared_ddl` prepares a `DROP` and a rename through the API, which SQL's `PREPARE` does not
+take for an `ALTER`, before any policy exists, and executes them once one does: the `DROP` of what
+the policy reads is refused and the rename carries the policy across, from a bypassing connection.

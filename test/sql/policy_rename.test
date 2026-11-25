@@ -1,0 +1,279 @@
+# name: test/sql/policy_rename.test
+# description: Renaming a protected table, a table a policy reads, or a column, carries the policies across, as in PostgreSQL
+# group: [sql]
+
+require rls
+
+statement ok
+ATTACH '{TEST_DIR}/policy_rename.db' AS db;
+
+statement ok
+USE db;
+
+statement ok
+CREATE TABLE acl (member VARCHAR);
+
+statement ok
+INSERT INTO acl VALUES ('bob');
+
+statement ok
+CREATE TABLE t (owner VARCHAR, secret VARCHAR, note VARCHAR);
+
+statement ok
+INSERT INTO t VALUES ('bob', 'mine', 'a'), ('alice', 'hers', 'b');
+
+statement ok
+CALL enable_rls('t');
+
+statement ok
+CALL create_policy('member', 't', 'owner IN (SELECT member FROM acl) AND t.note IS NOT NULL');
+
+query T
+SELECT string_agg(secret ORDER BY secret) FROM t;
+----
+mine
+
+# EXPLAIN plans the rename and runs nothing, so nothing moves.
+statement ok
+EXPLAIN ALTER TABLE t RENAME TO t2;
+
+query T
+SELECT string_agg(secret ORDER BY secret) FROM t;
+----
+mine
+
+query TIT
+SELECT table_name, policy_count, rls_enabled FROM rls_tables() ORDER BY table_name;
+----
+t	1	true
+
+# The table's policies move with it, and its own name in them follows.
+statement ok
+ALTER TABLE t RENAME TO t2;
+
+query T
+SELECT string_agg(secret ORDER BY secret) FROM t2;
+----
+mine
+
+query TIT
+SELECT table_name, policy_count, rls_enabled FROM rls_tables() ORDER BY table_name;
+----
+t2	1	true
+
+query T
+SELECT using_expression FROM rls_policies();
+----
+(("owner" = ANY(SELECT member FROM main.acl)) AND (t2.note IS NOT NULL))
+
+# The name it left is free: a table created under it is not protected by anything.
+statement ok
+CREATE TABLE t (owner VARCHAR, secret VARCHAR);
+
+statement ok
+INSERT INTO t VALUES ('alice', 'fresh');
+
+query T
+SELECT secret FROM t;
+----
+fresh
+
+statement ok
+DROP TABLE t;
+
+# A table a policy reads keeps the name it was read by, as an alias, so its columns still bind.
+statement ok
+ALTER TABLE acl RENAME TO allowed;
+
+query T
+SELECT using_expression FROM rls_policies();
+----
+(("owner" = ANY(SELECT member FROM main.allowed AS acl)) AND (t2.note IS NOT NULL))
+
+query T
+SELECT string_agg(secret ORDER BY secret) FROM t2;
+----
+mine
+
+# A column of the protected table, named outside any subquery.
+statement ok
+ALTER TABLE t2 RENAME COLUMN note TO remark;
+
+query T
+SELECT using_expression FROM rls_policies();
+----
+(("owner" = ANY(SELECT member FROM main.allowed AS acl)) AND (t2.remark IS NOT NULL))
+
+query T
+SELECT string_agg(secret ORDER BY secret) FROM t2;
+----
+mine
+
+# The left side of IN is evaluated outside the subquery, so it is the protected table's column.
+statement ok
+ALTER TABLE t2 RENAME COLUMN owner TO who;
+
+query T
+SELECT using_expression FROM rls_policies();
+----
+((who = ANY(SELECT member FROM main.allowed AS acl)) AND (t2.remark IS NOT NULL))
+
+query T
+SELECT string_agg(secret ORDER BY secret) FROM t2;
+----
+mine
+
+# Named inside a subquery, a bare name could be the subquery's own table's, so it is not guessed.
+statement ok
+CALL create_policy('inside', 't2', 'EXISTS (SELECT 1 FROM allowed a WHERE a.member = who)', permissive := false);
+
+statement error
+ALTER TABLE t2 RENAME COLUMN who TO owner;
+----
+is named inside a subquery
+
+statement ok
+CALL drop_policy('inside', 't2');
+
+# A column of a table the policy reads is the subquery's business entirely.
+statement error
+ALTER TABLE allowed RENAME COLUMN member TO name;
+----
+policy "member" on table db.main.t2 depends on it
+
+# Everything survives a reopening, under the names the renames left.
+statement ok
+USE memory;
+
+statement ok
+DETACH db;
+
+statement ok
+ATTACH '{TEST_DIR}/policy_rename.db' AS db;
+
+query T
+SELECT string_agg(secret ORDER BY secret) FROM db.t2;
+----
+mine
+
+query TI
+SELECT table_name, policy_count FROM rls_tables() ORDER BY table_name;
+----
+t2	1
+
+statement ok
+USE db;
+
+# A table to rename further down.
+statement ok
+CREATE TABLE v (owner VARCHAR, secret VARCHAR);
+
+statement ok
+INSERT INTO v VALUES ('bob', 'mine'), ('alice', 'hers');
+
+statement ok
+CALL enable_rls('v');
+
+statement ok
+CALL create_policy('by_owner', 'v', 'owner = ''bob''');
+
+# Inside a transaction the new name is protected at once, and a rollback puts everything back.
+statement ok
+BEGIN;
+
+statement ok
+ALTER TABLE v RENAME TO v2;
+
+query T
+SELECT string_agg(secret ORDER BY secret) FROM v2;
+----
+mine
+
+statement ok
+ROLLBACK;
+
+query T
+SELECT string_agg(secret ORDER BY secret) FROM v;
+----
+mine
+
+query TI
+SELECT table_name, policy_count FROM rls_tables() WHERE table_name LIKE 'v%' ORDER BY table_name;
+----
+v	1
+
+# Every policy of the table moves, restrictive ones included.
+statement ok
+CALL create_policy('also', 'v', 'secret <> ''nothing''', permissive := false);
+
+statement ok
+ALTER TABLE v RENAME TO v3;
+
+query TI
+SELECT table_name, policy_count FROM rls_tables() WHERE table_name LIKE 'v%' ORDER BY table_name;
+----
+v3	2
+
+# EXPLAIN ANALYZE runs what it explains, so the policies follow.
+statement ok
+EXPLAIN ANALYZE ALTER TABLE v3 RENAME TO v4;
+
+query T
+SELECT string_agg(secret ORDER BY secret) FROM v4;
+----
+mine
+
+# A table dropped under a name leaves its policies there; renaming another table onto that name
+# would merge the two sets.
+statement ok
+CREATE TABLE gone (owner VARCHAR);
+
+statement ok
+CALL enable_rls('gone');
+
+statement ok
+CALL create_policy('wide', 'gone', 'true');
+
+statement ok
+DROP TABLE gone;
+
+statement error
+ALTER TABLE v4 RENAME TO gone;
+----
+row-level security still keeps state under that name
+
+# A bypassing connection's rename is followed too: what moves is the policies, not anyone's access.
+statement ok
+SET rls_bypass = true;
+
+statement ok
+ALTER TABLE v4 RENAME TO v5;
+
+statement ok
+SET rls_bypass = false;
+
+query T
+SELECT string_agg(secret ORDER BY secret) FROM v5;
+----
+mine
+
+# Row-level security on its own, with no policy, moves too: deny-all stays deny-all.
+statement ok
+CREATE TABLE locked (v INTEGER);
+
+statement ok
+INSERT INTO locked VALUES (1);
+
+statement ok
+CALL enable_rls('locked');
+
+statement ok
+ALTER TABLE locked RENAME TO still_locked;
+
+query I
+SELECT count(*) FROM still_locked;
+----
+0
+
+statement ok
+USE memory;

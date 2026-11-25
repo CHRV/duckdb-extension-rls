@@ -84,6 +84,14 @@ struct RLSOperation {
 	string policy_name;
 };
 
+//! A protected table renamed by a committed transaction, remembered by the catalog oid of the table
+//! itself. See RLSPolicyStore::TryGetState.
+struct RLSRename {
+	RLSTableKey from;
+	RLSTableKey to;
+	idx_t table_oid = DConstants::INVALID_INDEX;
+};
+
 //! Applies one operation to a table state. Tolerant on purpose - validation belongs to
 //! RLSTransactionState::Push, and by commit time an operation has to land rather than throw
 //! halfway through a batch.
@@ -115,13 +123,20 @@ public:
 	static RLSPolicyStore &Get(ClientContext &context);
 	static RLSPolicyStore &Get(DatabaseInstance &db);
 
-	//! Commits a batch of operations atomically. Called from RLSTransactionState on COMMIT.
-	void Apply(const vector<RLSOperation> &operations);
+	//! Commits a batch of operations atomically, with the renames that moved policies across in
+	//! that transaction. Called from RLSTransactionState on COMMIT.
+	void Apply(const vector<RLSOperation> &operations, const vector<RLSRename> &renames = {});
 
 	//! Committed state of a table, whether or not RLS is enabled on it. Returns false when the
 	//! table was never registered. Read through RLSTransactionState rather than directly, so that
 	//! a transaction sees its own uncommitted changes.
-	bool TryGetState(const RLSTableKey &key, RLSTableState &result);
+	//!
+	//! The catalog is versioned and this store is not: a transaction that began before a rename
+	//! committed still finds the table under its old name, where its policies no longer are. Given
+	//! the catalog oid of the table it found, a name renamed away leads to the name the policies
+	//! were filed under - deny-all if nothing is there - while a different table created under the
+	//! old name since, which has an oid of its own, finds the name free.
+	bool TryGetState(const RLSTableKey &key, RLSTableState &result, idx_t table_oid = DConstants::INVALID_INDEX);
 	//! Snapshot of every registered table.
 	vector<pair<RLSTableKey, RLSTableState>> List();
 	//! Whether RLS is enabled on any table at all. Cheap on purpose: it is read once per query, to
@@ -179,7 +194,15 @@ public:
 	//! committed, so there is nothing left to refuse. This refuses rather than waits, because waiting
 	//! would block inside a table function while the caller holds DuckDB transaction locks.
 	bool TryBeginPolicyChange();
+	//! Also lifts every mark ProtectRenamedTo set: whoever set one held the policy change, and it is
+	//! over, committed or rolled back.
 	void EndPolicyChange();
+	//! A protected table is being renamed to this name by the transaction holding the policy change.
+	//! TransactionCommit runs after the storage commit, so between the two another connection can
+	//! already see the table under its new name while its policies are still filed under the old one;
+	//! until Apply lands, the name reads as enabled with no policy - deny-all - for everyone. The
+	//! renaming transaction sees its own pending operations on top, which give the real state.
+	void ProtectRenamedTo(const RLSTableKey &key);
 
 	//! Records that this instance has seen a policy log on disk, whether by finding one at load time
 	//! or by creating one to append to. Called from policy_persistence.cpp, which is the only code
@@ -224,6 +247,11 @@ private:
 	//! Guards the window between a policy change validating against this instance's own snapshot and
 	//! that change committing. See TryBeginPolicyChange.
 	atomic<bool> policy_change_in_progress {false};
+	//! See ProtectRenamedTo. Guarded by store_lock.
+	vector<RLSTableKey> renamed_to;
+	//! See TryGetState. Guarded by store_lock; an entry goes once anything is filed under its old name
+	//! again.
+	vector<RLSRename> renamed_away;
 	//! Monotone for the life of the instance: never cleared, not on DETACH and not when the
 	//! transaction that created a log rolls back. Clearing it on rollback would need to distinguish
 	//! "this instance's only sighting of a log was undone" from "some other transaction also saw one

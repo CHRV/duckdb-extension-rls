@@ -313,20 +313,17 @@ void CheckAlterTable(ClientContext &context, RLSTransactionState &state, AlterTa
 
 	switch (info.alter_table_type) {
 	case AlterTableType::RENAME_TABLE:
-		if (protected_table) {
-			throw DependencyException(StringUtil::Format(
-			    "Cannot rename table %s while row-level security is enabled on it or it holds policies: they are "
-			    "kept under its name, and the renamed table would be left unprotected. Disable row-level security "
-			    "and drop its policies first, then enable and create them again under the new name.",
-			    table_name));
-		}
-		if (read_by_policy) {
-			RefuseFor(context, "rename table " + table_name, read_by_policy->by);
-		}
+		// Followed: rls/policy_rename.hpp carries the policies across when the rename runs.
 		return;
 	case AlterTableType::RENAME_COLUMN: {
-		auto &column = info.Cast<RenameColumnInfo>().old_name;
-		refuse_column_change(column, "rename column \"" + column.GetIdentifierName() + "\" of " + table_name);
+		// Followed for the table's own policies, where rls/policy_rename.hpp can tell what each
+		// reference means. A policy of another table reading this one names it inside a subquery,
+		// where a bare name may be either table's.
+		auto use = dependencies.FindObject(object, true);
+		if (use) {
+			auto &column = info.Cast<RenameColumnInfo>().old_name;
+			RefuseFor(context, "rename column \"" + column.GetIdentifierName() + "\" of " + table_name, use->by);
+		}
 		return;
 	}
 	case AlterTableType::REMOVE_COLUMN: {
@@ -398,9 +395,11 @@ void CheckAlter(ClientContext &context, RLSTransactionState &state, LogicalAlter
 		CheckAlterTable(context, state, info.Cast<AlterTableInfo>(), object);
 		return;
 	case AlterType::ALTER_VIEW:
+		// The only ALTER VIEW is a rename, which rls/policy_rename.hpp follows.
+		return;
 	case AlterType::ALTER_SCALAR_FUNCTION:
 	case AlterType::ALTER_TABLE_FUNCTION:
-		// A renamed view, or a function given another overload, no longer is what the policy named.
+		// A function given another overload no longer is what the policy called.
 		RefuseIfUsed(context, CollectDependencies(context, state), object, "alter " + Describe(object));
 		return;
 	case AlterType::INVALID:

@@ -313,7 +313,7 @@ void ApplyRLSWriteChecks(PlannerExtensionInput &input, RLSTransactionState &tran
 		auto &table = is_insert ? plan->Cast<LogicalInsert>().table : plan->Cast<LogicalUpdate>().table;
 
 		RLSTableState state;
-		if (!plan->children.empty() && transaction.TryGetEnabledState(input.context, RLSTableKeyFor(table), state)) {
+		if (!plan->children.empty() && transaction.TryGetEnabledState(input.context, table, state)) {
 			// The ON CONFLICT branch updates the conflicting row inside the insert operator, against
 			// the table itself: there is no scan to filter, so the row it overwrites need not have
 			// been visible, and the new row it forms is not the tuple the check was built for. The

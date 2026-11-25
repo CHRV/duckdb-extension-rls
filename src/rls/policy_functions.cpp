@@ -334,6 +334,15 @@ static vector<RLSListedTable> ListAttached(ClientContext &context) {
 			continue;
 		}
 		auto &attached = *database->second;
+		if (!entry.second.enabled && entry.second.policies.empty() &&
+		    !Catalog::GetEntry<TableCatalogEntry>(
+		        context,
+		        QualifiedName(attached.GetName(), Identifier(entry.first.schema), Identifier(entry.first.table)),
+		        OnEntryNotFound::RETURN_NULL)) {
+			// Nothing is kept under this name any more, and no table has it: what a rename leaves
+			// behind, or a table dropped after its policies were.
+			continue;
+		}
 		result.push_back({attached.GetName().GetIdentifierName(), RLSDatabasePersists(attached), std::move(entry.first),
 		                  std::move(entry.second)});
 	}

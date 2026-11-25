@@ -1,5 +1,5 @@
 # name: test/sql/policy_dependencies.test
-# description: What a policy reads cannot be dropped, renamed or redefined under it, as PostgreSQL's pg_depend has it
+# description: What a policy reads cannot be dropped or redefined under it, as PostgreSQL's pg_depend has it
 # group: [sql]
 
 require rls
@@ -36,10 +36,12 @@ ALTER TABLE t DROP COLUMN owner;
 ----
 policy "member" on table memory.main.t depends on it
 
+# Renaming it is followed where it can be told apart (see policy_rename.test); here it is named
+# inside the subquery, where a bare name could be the subquery's own table's.
 statement error
 ALTER TABLE t RENAME COLUMN owner TO who;
 ----
-policy "member" on table memory.main.t depends on it
+Cannot follow this rename in policy "member"
 
 statement error
 ALTER TABLE t ALTER owner TYPE VARCHAR[];
@@ -63,25 +65,8 @@ ALTER TABLE t ALTER secret TYPE INTEGER;
 ----
 including the rows this connection may not see
 
-# The table is protected under its name: renamed, it would be left unprotected.
-statement error
-ALTER TABLE t RENAME TO t2;
-----
-the renamed table would be left unprotected
-
-# Row-level security on its own, with no policy at all, is protection too.
-statement ok
-CREATE TABLE locked (v INTEGER);
-
-statement ok
-CALL enable_rls('locked');
-
-statement error
-ALTER TABLE locked RENAME TO unlocked;
-----
-the renamed table would be left unprotected
-
-# The table the policy's subquery reads: not dropped, CASCADE or not, not renamed, not altered.
+# The table the policy's subquery reads: not dropped, CASCADE or not, and its columns not changed.
+# Renaming it is followed (policy_rename.test).
 statement error
 DROP TABLE acl.membership;
 ----
@@ -89,11 +74,6 @@ policy "member" on table memory.main.t depends on it
 
 statement error
 DROP TABLE acl.membership CASCADE;
-----
-policy "member" on table memory.main.t depends on it
-
-statement error
-ALTER TABLE acl.membership RENAME TO members;
 ----
 policy "member" on table memory.main.t depends on it
 
@@ -201,11 +181,6 @@ statement error
 DROP TABLE acl.membership;
 ----
 policy "member" on table memory.main.t depends on it
-
-statement error
-ALTER TABLE t RENAME TO t2;
-----
-the renamed table would be left unprotected
 
 # What a bypassing connection may see anyway, it may rewrite.
 statement ok

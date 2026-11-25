@@ -1,5 +1,7 @@
 #include "rls/policy_store.hpp"
 
+#include <algorithm>
+
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/common/exception.hpp"
@@ -104,8 +106,16 @@ void RLSPolicyStore::RecomputeEnabledTables() {
 	enabled_tables = enabled;
 }
 
-void RLSPolicyStore::Apply(const vector<RLSOperation> &operations) {
+void RLSPolicyStore::Apply(const vector<RLSOperation> &operations, const vector<RLSRename> &renames) {
 	lock_guard<mutex> guard(store_lock);
+	for (auto &operation : operations) {
+		renamed_away.erase(std::remove_if(renamed_away.begin(), renamed_away.end(),
+		                                  [&](const RLSRename &rename) { return rename.from == operation.key; }),
+		                   renamed_away.end());
+	}
+	for (auto &rename : renames) {
+		renamed_away.push_back(rename);
+	}
 	// Applied to copies first, and swapped in only once every operation in the batch has landed. The
 	// caller has already emptied its pending list by the time this runs, so there is nothing to retry
 	// with: an operation that threw halfway through would leave the store holding half a transaction
@@ -263,7 +273,16 @@ bool RLSPolicyStore::TryBeginPolicyChange() {
 }
 
 void RLSPolicyStore::EndPolicyChange() {
+	{
+		lock_guard<mutex> guard(store_lock);
+		renamed_to.clear();
+	}
 	policy_change_in_progress = false;
+}
+
+void RLSPolicyStore::ProtectRenamedTo(const RLSTableKey &key) {
+	lock_guard<mutex> guard(store_lock);
+	renamed_to.push_back(key);
 }
 
 void RLSPolicyStore::MarkPolicyLogReachable() {
@@ -274,10 +293,44 @@ bool RLSPolicyStore::HasReachablePolicyLog() const {
 	return policy_log_reachable;
 }
 
-bool RLSPolicyStore::TryGetState(const RLSTableKey &key, RLSTableState &result) {
+bool RLSPolicyStore::TryGetState(const RLSTableKey &key_p, RLSTableState &result, idx_t table_oid) {
 	lock_guard<mutex> guard(store_lock);
+	auto key = key_p;
+	bool followed = false;
+	if (table_oid != DConstants::INVALID_INDEX) {
+		// Bounded, so that a chain of renames back and forth cannot loop.
+		for (idx_t hop = 0; hop < renamed_away.size(); hop++) {
+			bool moved = false;
+			for (auto &rename : renamed_away) {
+				if (rename.from == key && rename.table_oid == table_oid) {
+					key = rename.to;
+					moved = true;
+					break;
+				}
+			}
+			if (!moved) {
+				break;
+			}
+			followed = true;
+		}
+	}
+	// Ahead of what is filed under the name: a rename onto it is only allowed when nothing is kept
+	// there, but an earlier rename away can leave an empty, disabled entry behind.
+	for (auto &renamed : renamed_to) {
+		if (renamed == key) {
+			result = RLSTableState();
+			result.enabled = true;
+			return true;
+		}
+	}
 	auto entry = tables.find(key);
 	if (entry == tables.end()) {
+		if (followed) {
+			// Renamed away, and nothing filed where it went: refuse rather than read it unprotected.
+			result = RLSTableState();
+			result.enabled = true;
+			return true;
+		}
 		return false;
 	}
 	result = entry->second;

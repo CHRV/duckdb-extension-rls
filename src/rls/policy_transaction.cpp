@@ -23,9 +23,10 @@ RLSTransactionState &RLSTransactionState::Get(ClientContext &context) {
 	return *state;
 }
 
-RLSTableState RLSTransactionState::VisibleState(ClientContext &context, const RLSTableKey &key, bool &known) {
+RLSTableState RLSTransactionState::VisibleState(ClientContext &context, const RLSTableKey &key, bool &known,
+                                                idx_t table_oid) {
 	RLSTableState state;
-	known = RLSPolicyStore::Get(context).TryGetState(key, state);
+	known = RLSPolicyStore::Get(context).TryGetState(key, state, table_oid);
 	for (auto &op : pending) {
 		if (op.key == key) {
 			known = true;
@@ -108,6 +109,19 @@ void RLSTransactionState::Push(ClientContext &context, RLSOperation op) {
 }
 
 bool RLSTransactionState::TryGetEnabledState(ClientContext &context, const RLSTableKey &key, RLSTableState &result) {
+	return TryGetEnabledState(context, key, DConstants::INVALID_INDEX, result);
+}
+
+bool RLSTransactionState::TryGetEnabledState(ClientContext &context, TableCatalogEntry &table, RLSTableState &result) {
+	return TryGetEnabledState(context, RLSTableKeyFor(table), table.oid, result);
+}
+
+void RLSTransactionState::RecordRename(RLSRename rename) {
+	pending_renames.push_back(std::move(rename));
+}
+
+bool RLSTransactionState::TryGetEnabledState(ClientContext &context, const RLSTableKey &key, idx_t table_oid,
+                                             RLSTableState &result) {
 	if (RLSIsPolicyLog(key)) {
 		// The log is protected by the extension whose policies it holds: enabled, with no policy at
 		// all, which is deny by default. A query therefore reads no row of it and writes none, while
@@ -139,7 +153,7 @@ bool RLSTransactionState::TryGetEnabledState(ClientContext &context, const RLSTa
 		return false;
 	}
 	bool known = false;
-	auto state = VisibleState(context, key, known);
+	auto state = VisibleState(context, key, known, table_oid);
 	if (!known || !state.enabled) {
 		return false;
 	}
@@ -325,8 +339,10 @@ void RLSTransactionState::ReleasePolicyChange(ClientContext &context) {
 void RLSTransactionState::TransactionCommit(MetaTransaction &, ClientContext &context) {
 	auto operations = std::move(pending);
 	pending.clear();
-	if (!operations.empty()) {
-		RLSPolicyStore::Get(context).Apply(operations);
+	auto renames = std::move(pending_renames);
+	pending_renames.clear();
+	if (!operations.empty() || !renames.empty()) {
+		RLSPolicyStore::Get(context).Apply(operations, renames);
 	}
 	// Released after Apply, not before: the lock's whole job is to keep a second transaction from
 	// validating against this instance's committed state until this one has actually landed in it.
@@ -335,6 +351,7 @@ void RLSTransactionState::TransactionCommit(MetaTransaction &, ClientContext &co
 
 void RLSTransactionState::TransactionRollback(MetaTransaction &, ClientContext &context, optional_ptr<ErrorData>) {
 	pending.clear();
+	pending_renames.clear();
 	// The same release as TransactionCommit, so that a transaction which pushed a change and then
 	// rolled back frees the next one to proceed. A connection destroyed mid-transaction is covered
 	// without any destructor here: TransactionContext::~TransactionContext rolls back an active

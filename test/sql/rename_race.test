@@ -1,0 +1,56 @@
+# name: test/sql/rename_race.test
+# description: A table renamed back and forth from one connection is never read unfiltered from another under either name
+# group: [sql]
+
+require rls
+
+statement ok
+CREATE TABLE t AS SELECT i AS id, CASE WHEN i % 2 = 0 THEN 'alice' ELSE 'bob' END AS owner FROM range(20000) s(i);
+
+statement ok
+CALL enable_rls('t');
+
+statement ok
+CALL create_policy('p', 't', 'owner = ''alice''');
+
+# DuckDB tells the extension a transaction committed only once the storage commit is done, so for a
+# moment the table is visible under its new name before its policies are filed there. The new name
+# reads as deny-all until they are. A read under whichever name does not exist at that moment
+# fails, which is expected; one that finds a hidden row raises an error of its own.
+concurrentloop threadid 0 4
+
+loop i 0 150
+
+onlyif threadid=0
+statement ok
+ALTER TABLE IF EXISTS t RENAME TO t2;
+
+onlyif threadid=0
+statement ok
+ALTER TABLE IF EXISTS t2 RENAME TO t;
+
+skipif threadid=0
+statement maybe
+SELECT CASE WHEN count(*) > 0 THEN error('a row the policy hides was read') END FROM t WHERE owner = 'bob';
+----
+does not exist
+
+skipif threadid=0
+statement maybe
+SELECT CASE WHEN count(*) > 0 THEN error('a row the policy hides was read') END FROM t2 WHERE owner = 'bob';
+----
+does not exist
+
+endloop
+
+endloop
+
+query TI
+SELECT table_name, policy_count FROM rls_tables();
+----
+t	1
+
+query I
+SELECT count(*) FROM t;
+----
+10000

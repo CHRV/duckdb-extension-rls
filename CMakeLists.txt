@@ -17,6 +17,7 @@ set(EXTENSION_SOURCES
     src/rls/policy_store.cpp
     src/rls/policy_qualify.cpp
     src/rls/policy_dependencies.cpp
+    src/rls/policy_rename.cpp
     src/rls/policy_predicate.cpp
     src/rls/policy_persistence.cpp
     src/rls/policy_transaction.cpp

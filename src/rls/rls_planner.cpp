@@ -24,6 +24,7 @@
 #include "rls/policy_dependencies.hpp"
 #include "rls/policy_persistence.hpp"
 #include "rls/policy_predicate.hpp"
+#include "rls/policy_rename.hpp"
 #include "rls/policy_store.hpp"
 #include "rls/policy_subplan.hpp"
 #include "rls/policy_transaction.hpp"
@@ -244,7 +245,7 @@ static bool IsUnhandledWriteOperator(LogicalOperatorType type) {
 static void RefuseMergeIntoProtectedTable(PlannerExtensionInput &input, RLSTransactionState &transaction,
                                           LogicalMergeInto &merge) {
 	RLSTableState state;
-	if (!transaction.TryGetEnabledState(input.context, RLSTableKeyFor(merge.table), state)) {
+	if (!transaction.TryGetEnabledState(input.context, merge.table, state)) {
 		return;
 	}
 	throw NotImplementedException(
@@ -496,7 +497,7 @@ static void ApplyRLSToQueryPlan(PlannerExtensionInput &input, unique_ptr<Logical
 			auto key = RLSTableKeyFor(*table);
 			RLSTableState state;
 			if (rls_state.expanding.count(key) == 0 &&
-			    transaction_state.TryGetEnabledState(input.context, key, state)) {
+			    transaction_state.TryGetEnabledState(input.context, *table, state)) {
 				auto commands = CommandsForScan(rls_state, key, get);
 				if (NeedsSubplan(state, commands)) {
 					ReplaceScanWithPolicySubplan(input, plan, get, state, commands, *table);
@@ -539,9 +540,9 @@ static bool IsMaintenancePlan(const LogicalOperator &plan) {
 }
 
 //! EXPLAIN ANALYZE runs the statement it explains, so the refusals below look through it.
-static LogicalOperator &ExplainedStatement(LogicalOperator &plan) {
-	if (plan.type == LogicalOperatorType::LOGICAL_EXPLAIN && !plan.children.empty()) {
-		return ExplainedStatement(*plan.children[0]);
+static unique_ptr<LogicalOperator> &ExplainedStatement(unique_ptr<LogicalOperator> &plan) {
+	if (plan->type == LogicalOperatorType::LOGICAL_EXPLAIN && !plan->children.empty()) {
+		return ExplainedStatement(plan->children[0]);
 	}
 	return plan;
 }
@@ -566,7 +567,8 @@ static void RLSPostBindEntryPoint(PlannerExtensionInput &input, BoundStatement &
 	if (!plan) {
 		return;
 	}
-	auto &root = ExplainedStatement(*plan);
+	auto &root_slot = ExplainedStatement(plan);
+	auto &root = *root_slot;
 	// PREPARE, and an EXECUTE that re-plans, hold a body planned by a Planner of their own
 	// (bind_prepare.cpp, bind_execute.cpp), which ran this pass on it already. Walking it again would
 	// apply every policy twice.
@@ -591,6 +593,13 @@ static void RLSPostBindEntryPoint(PlannerExtensionInput &input, BoundStatement &
 	// Also for every connection: what is protected here is the policies, which are kept by name and
 	// read by name, not access to rows.
 	RLSRefuseBreakingPolicyDependencies(input.context, transaction_state, root);
+	if (root.type == LogicalOperatorType::LOGICAL_ALTER && RLSIsPolicyFollowedRename(*root.Cast<LogicalAlter>().info) &&
+	    !transaction_state.List(input.context).empty()) {
+		// Which policies the rename carries across is worked out when it runs, from the state then:
+		// planned now, a PREPARE or an EXPLAIN would rename nothing.
+		root_slot = RLSPlanPolicyFollowedRename(input, std::move(root.Cast<LogicalAlter>().info));
+		return;
+	}
 	if (IsMaintenancePlan(root)) {
 		return;
 	}
