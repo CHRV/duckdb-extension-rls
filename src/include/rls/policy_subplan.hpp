@@ -12,6 +12,20 @@ namespace duckdb {
 //! parser.
 string RLSQualifiedTableName(TableCatalogEntry &table);
 
+//! Puts what replaces a protected table's scan behind DuckDB's secure-view boundary, the
+//! counterpart of a PostgreSQL security_barrier view: the optimizer may still push a query's filter
+//! into it, but one that can throw or has side effects is evaluated only after the policy has
+//! filtered, so an error cannot report a value from a row the policy hides. The boundary also
+//! freezes the cardinality estimate, so the plan around it does not depend on what statistics say
+//! about the hidden rows.
+//!
+//! EXPLAIN never shows the operators inside a secure view, so the boundary's own label says what it
+//! enforces: the predicate of each command, as rls_policies() shows the policies it combines. That
+//! is the policies' text, which any connection can read, and nothing about the rows.
+unique_ptr<LogicalOperator> RLSSecureBoundary(ClientContext &context, TableCatalogEntry &table,
+                                              const RLSTableState &state, const vector<RLSCommand> &commands,
+                                              unique_ptr<LogicalOperator> plan);
+
 //! Replaces a scan of a protected table with the plan DuckDB's own binder produces for
 //!
 //!     SELECT <the columns the scan projected> FROM <table> WHERE <the policy predicate>

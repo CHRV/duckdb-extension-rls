@@ -1,0 +1,10 @@
+# name: test/sql/optimizer_off/policy_barrier.test
+# description: policy_barrier.test with the optimizer switched off for every connection
+# group: [optimizer_off]
+
+statement ok
+SET GLOBAL enable_optimizer = false;
+
+include test/sql/policy_barrier.test
+
+include test/sql/optimizer_off/still_off.test_template

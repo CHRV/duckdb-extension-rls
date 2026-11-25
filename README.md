@@ -366,10 +366,11 @@ connection's included: every other query keeps running, and `DETACH` is the way 
 | `subqueries.test` | Subqueries in USING and in WITH CHECK, including correlated and nested RLS |
 | `join_condition_subqueries.test` | A query's subquery nested in another's operand in an outer join's condition |
 | `policy_dependencies.test` | What a policy reads cannot be dropped, redefined or taken over by an added column, bypass or not; no views or user macros |
+| `policy_barrier.test` | An error a query's own expression raises cannot report a hidden value; the secure-view boundary |
 | `policy_name_resolution.test` | A policy's names against temp tables and macros, shadowing built-ins and operators, types, `search_path`, and a database attached under another alias |
 | `enforcement.test` | RETURNING, MERGE INTO / ON CONFLICT, per-scan commands, optimizer settings, PREPARE |
 | `optimizer_race.test` | The optimizer switched off and on from another connection while protected tables are read |
-| `optimizer_off/*.test` | Twenty of the files above replayed with the optimizer off for every connection |
+| `optimizer_off/*.test` | Twenty-one of the files above replayed with the optimizer off for every connection |
 | `bypass.test` | `rls_bypass` at session and global scope, and what it does and does not switch off |
 | `write_visibility.test` | A row the `SELECT` policies hide cannot be updated, deleted or returned |
 | `persistence.test` | Policies across a reopening, and what may not be done to the log |
@@ -470,6 +471,27 @@ expression would never be planned. Instead the scan is replaced with the plan th
 produces for `SELECT <the scan's columns> FROM <table> WHERE <the policy>`, wrapped in a projection that
 republishes the scan's original table index. The policy is bound in isolation from the calling
 query - it cannot reach the caller's tables, the same way a view body cannot.
+
+Either way, what replaces the scan sits behind DuckDB's secure-view boundary, its counterpart of a
+PostgreSQL `security_barrier` view. The optimizer may still push a query's own filter into it, but
+one that can throw or has side effects - a `CAST` that fails, `error()` - is evaluated only after the
+policy has filtered, so the error cannot report a value from a row the policy hides; and the
+boundary freezes the row estimate, so the plan around it does not depend on what statistics say
+about the hidden rows. `EXPLAIN` shows the boundary as `Secure View`, with what was pushed into it.
+As for any secure view it never shows the operators inside, so the boundary's label says what it
+enforces instead - the predicate of each command, built from the policies as `rls_policies()` shows
+them, `false` when nothing grants access:
+
+```
+╭─ Secure View ───────────────────────────────────────────╮
+│ View:                                                   │
+│ row-level security on t,                                │
+│ SELECT: (("owner" = 'bob') AND ("secret" IS NOT NULL))  │
+╰─────────────────────────────────────────────────────────╯
+```
+
+That is the text of the policies, which any connection can read already, and nothing about the
+rows - PostgreSQL's `EXPLAIN` shows a row security filter the same way.
 
 Two consequences worth knowing:
 
@@ -578,6 +600,10 @@ is the safe direction.
 
 ## Known gaps
 
+- **A table with a column named `rowid` takes no `UPDATE` or `DELETE` under a policy holding a
+  subquery.** That policy is applied by handing SQL back to the binder, the column takes the name
+  over, and SQL has no other way to say the row id the write needs; handed the column's values
+  instead, the write would land on rows the policy hides. It is refused; rename the column.
 - **No users and no roles.** No `TO role` clause, no role hierarchy, and nothing that identifies a
   connection. `rls_bypass` is the nearest thing to PostgreSQL's `BYPASSRLS`, and there is no
   equivalent of `FORCE ROW LEVEL SECURITY` - both of those rest on object ownership, which DuckDB

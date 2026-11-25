@@ -143,7 +143,7 @@ static void WrapGetWithRLSFilter(PlannerExtensionInput &input, unique_ptr<Logica
 	projection->ResolveOperatorTypes();
 	projection->EstimateCardinality(input.context);
 
-	plan = std::move(projection);
+	plan = RLSSecureBoundary(input.context, table, state, commands, std::move(projection));
 }
 
 //! A policy whose USING expression holds a subquery cannot be applied by injecting an expression,

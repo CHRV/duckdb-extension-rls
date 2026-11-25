@@ -374,3 +374,50 @@ statement error
 INSERT INTO notes VALUES (1, 'alice');
 ----
 new row violates row-level security policy
+
+# A column named rowid hides the row id an UPDATE or DELETE needs, and SQL has no other way to say
+# it: handed that column's values as row ids, the write would land on rows the policy hides.
+statement ok
+CREATE TABLE numbered (rowid BIGINT, owner VARCHAR, secret VARCHAR);
+
+statement ok
+INSERT INTO numbered VALUES (1, 'bob', 'mine'), (0, 'alice', 'hers');
+
+statement ok
+CREATE TABLE numbered_members (name VARCHAR);
+
+statement ok
+INSERT INTO numbered_members VALUES ('bob');
+
+statement ok
+CALL enable_rls('numbered');
+
+statement ok
+CALL create_policy('member', 'numbered', 'owner IN (SELECT name FROM numbered_members)');
+
+query T
+SELECT secret FROM numbered;
+----
+mine
+
+statement error
+UPDATE numbered SET secret = 'changed';
+----
+which hides the row id the write needs
+
+statement error
+DELETE FROM numbered;
+----
+which hides the row id the write needs
+
+statement ok
+SET rls_bypass = true;
+
+query TT
+SELECT owner, secret FROM numbered ORDER BY owner;
+----
+alice	hers
+bob	mine
+
+statement ok
+SET rls_bypass = false;

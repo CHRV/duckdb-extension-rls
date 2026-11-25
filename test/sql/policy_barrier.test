@@ -1,0 +1,116 @@
+# name: test/sql/policy_barrier.test
+# description: An error a query's own expression raises cannot report a value from a row a policy hides
+# group: [sql]
+
+require rls
+
+statement ok
+CREATE TABLE t (owner VARCHAR, secret VARCHAR);
+
+statement ok
+INSERT INTO t SELECT 'bob', '1' FROM range(2000);
+
+statement ok
+INSERT INTO t VALUES ('alice', 'alice_topsecret');
+
+statement ok
+CREATE TABLE members (name VARCHAR);
+
+statement ok
+INSERT INTO members VALUES ('bob');
+
+statement ok
+CREATE TABLE s AS SELECT * FROM t;
+
+statement ok
+CALL enable_rls('t');
+
+statement ok
+CALL create_policy('own', 't', 'owner = ''bob''');
+
+# The same, with a policy that takes the sub-plan route.
+statement ok
+CALL enable_rls('s');
+
+statement ok
+CALL create_policy('member', 's', 'owner IN (SELECT name FROM members)');
+
+# Every expression below would fail on alice's row, and the message would carry her secret.
+foreach tbl t s
+
+query I
+SELECT count(*) FROM ${tbl} WHERE CAST(secret AS INTEGER) = 1;
+----
+2000
+
+query I
+SELECT count(*) FROM ${tbl} WHERE CASE WHEN secret <> '1' THEN error(secret) ELSE true END;
+----
+2000
+
+query I
+SELECT count(*) FROM ${tbl} JOIN range(1) r(i) ON CAST(${tbl}.secret AS INTEGER) = r.i + 1;
+----
+2000
+
+query I
+SELECT count(*) FILTER (WHERE CAST(secret AS INTEGER) = 1) FROM ${tbl};
+----
+2000
+
+query I
+SELECT max(CAST(secret AS INTEGER)) FROM ${tbl};
+----
+1
+
+query I
+SELECT count(*) FROM (SELECT * FROM ${tbl}) sub WHERE CAST(sub.secret AS INTEGER) = 1;
+----
+2000
+
+query I
+SELECT count(*) FROM ${tbl} WHERE owner IN (SELECT owner FROM ${tbl} WHERE CAST(secret AS INTEGER) = 1);
+----
+2000
+
+statement ok
+UPDATE ${tbl} SET secret = secret WHERE CAST(secret AS INTEGER) = 1;
+
+statement ok
+DELETE FROM ${tbl} WHERE CAST(secret AS INTEGER) = 2;
+
+endloop
+
+# What replaces the scan sits behind DuckDB's secure-view boundary, which is what holds this up
+# whatever the optimizer decides to push where.
+query II
+EXPLAIN SELECT * FROM t WHERE CAST(secret AS INTEGER) = 1;
+----
+physical_plan	<REGEX>:[\s\S]*row-level security on t[\s\S]*
+
+query II
+EXPLAIN SELECT * FROM s WHERE CAST(secret AS INTEGER) = 1;
+----
+physical_plan	<REGEX>:[\s\S]*row-level security on s[\s\S]*
+
+# Its operators are never shown, so the boundary says what it enforces: each command's predicate,
+# as rls_policies() shows the policies it combines. Restrictive policies are AND-ed on.
+statement ok
+CALL create_policy('also', 't', 'secret IS NOT NULL', permissive := false);
+
+query II
+EXPLAIN SELECT * FROM t;
+----
+physical_plan	<REGEX>:[\s\S]*SELECT: \(\("owner" = 'bob'\) AND \("secret" IS NOT NULL\)\)[\s\S]*
+
+# With no policy at all, nothing is granted.
+statement ok
+CREATE TABLE locked (v INTEGER);
+
+statement ok
+CALL enable_rls('locked');
+
+query II
+EXPLAIN SELECT * FROM locked;
+----
+physical_plan	<REGEX>:[\s\S]*SELECT: false[\s\S]*

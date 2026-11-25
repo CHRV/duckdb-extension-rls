@@ -1,12 +1,15 @@
 #include "rls/policy_subplan.hpp"
 
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/string_util.hpp"
 #include "duckdb/parser/keyword_helper.hpp"
 #include "duckdb/parser/parser.hpp"
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_columnref_expression.hpp"
 #include "duckdb/planner/operator/logical_projection.hpp"
+#include "duckdb/planner/operator/logical_secure_view.hpp"
 #include "rls/policy_predicate.hpp"
+#include "rls/policy_qualify.hpp"
 
 namespace duckdb {
 
@@ -39,6 +42,16 @@ static string RenderSelectList(LogicalGet &get) {
 		}
 		auto index = column_id.GetPrimaryIndex();
 		if (index == COLUMN_IDENTIFIER_ROW_ID) {
+			// A column of the table named rowid takes the name over, and there is no other way to say
+			// the row id in SQL: the sub-plan would hand the write that column's values as row ids,
+			// and the write would land on whichever rows they happen to number.
+			for (auto &name : get.names) {
+				if (StringUtil::CIEquals(name.GetIdentifierName(), "rowid")) {
+					throw NotImplementedException(
+					    "RLS cannot apply a policy containing a subquery to this write: the table has a column "
+					    "named \"rowid\", which hides the row id the write needs. Rename the column.");
+				}
+			}
 			select_list += "rowid";
 		} else if (index < get.names.size()) {
 			select_list += KeywordHelper::WriteOptionallyQuoted(get.names[index].GetIdentifierName());
@@ -110,7 +123,24 @@ void ReplaceScanWithPolicySubplan(PlannerExtensionInput &input, unique_ptr<Logic
 	projection->ResolveOperatorTypes();
 	projection->EstimateCardinality(input.context);
 
-	plan = std::move(projection);
+	plan = RLSSecureBoundary(input.context, table, state, commands, std::move(projection));
+}
+
+unique_ptr<LogicalOperator> RLSSecureBoundary(ClientContext &context, TableCatalogEntry &table,
+                                              const RLSTableState &state, const vector<RLSCommand> &commands,
+                                              unique_ptr<LogicalOperator> plan) {
+	auto label = "row-level security on " + table.name.GetIdentifierName();
+	for (auto command : commands) {
+		label +=
+		    "\n" + RLSCommandToString(command) + ": " + CombineRLSSQL(state, command, [&](const RLSPolicy &policy) {
+			    // Rendered by the parser, so it already brackets whatever it has to.
+			    return RLSDisplayPolicyExpression(context, policy.using_expr);
+		    });
+	}
+	auto boundary = make_uniq<LogicalSecureView>(std::move(label), std::move(plan));
+	boundary->ResolveOperatorTypes();
+	boundary->EstimateCardinality(context);
+	return std::move(boundary);
 }
 
 } // namespace duckdb
