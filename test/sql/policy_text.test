@@ -1,0 +1,397 @@
+# name: test/sql/policy_text.test
+# description: A policy means what it meant when it was created: a comment in its text, or a connection's parser and binder settings, cannot change what it grants
+# group: [sql]
+
+require rls
+
+statement ok
+CREATE TABLE grants (allowed INTEGER);
+
+statement ok
+INSERT INTO grants VALUES (1), (2), (3);
+
+# A line comment at the end of one policy, and a newline at the end of the next. Pasted into the
+# same SQL text, the comment would run to that newline and swallow everything in between - the
+# other policy included. The text a policy is stored as is written back from its parse, so no
+# comment survives in it. The subquery is what sends a table through the SQL that is rendered from
+# the policies rather than through bound expressions.
+
+statement ok
+CREATE TABLE c (id INTEGER, region VARCHAR, note VARCHAR);
+
+statement ok
+INSERT INTO c VALUES (1, 'eu', 'a'), (2, 'us', 'b'), (3, 'eu', 'c');
+
+statement ok
+CALL enable_rls('c');
+
+statement ok
+CALL create_policy('member', 'c', 'id IN (SELECT allowed FROM grants) --');
+
+statement ok
+CALL create_policy('eu_only', 'c', 'region = ''eu''
+', permissive := false);
+
+query T
+SELECT using_expression FROM rls_policies() WHERE table_name = 'c' ORDER BY policy_name;
+----
+(region = 'eu')
+(id = ANY(SELECT allowed FROM main.grants))
+
+query I
+SELECT id FROM c ORDER BY id;
+----
+1
+3
+
+# The same, on the rows an UPDATE or a DELETE targets: the policies for the command, with the
+# SELECT policies on top.
+
+statement ok
+CREATE TABLE cu (id INTEGER, region VARCHAR, note VARCHAR);
+
+statement ok
+INSERT INTO cu VALUES (1, 'eu', 'a'), (2, 'us', 'b'), (3, 'eu', 'c');
+
+statement ok
+CALL enable_rls('cu');
+
+statement ok
+CALL create_policy('upd', 'cu', 'id IN (SELECT allowed FROM grants) --', command := 'UPDATE');
+
+statement ok
+CALL create_policy('del', 'cu', 'id IN (SELECT allowed FROM grants) --', command := 'DELETE');
+
+statement ok
+CALL create_policy('sel', 'cu', 'region = ''eu''
+', command := 'SELECT');
+
+statement ok
+UPDATE cu SET note = 'changed';
+
+query II
+DELETE FROM cu WHERE note = 'changed' RETURNING id, region;
+----
+1	eu
+3	eu
+
+statement ok
+SET rls_bypass = true;
+
+query ITT
+SELECT * FROM cu ORDER BY id;
+----
+2	us	b
+
+statement ok
+SET rls_bypass = false;
+
+# And on the rows an INSERT writes, through WITH CHECK.
+
+statement ok
+CREATE TABLE cw (id INTEGER, region VARCHAR);
+
+statement ok
+CALL enable_rls('cw');
+
+statement ok
+CALL create_policy('team', 'cw', 'true', with_check := 'id IN (SELECT allowed FROM grants) --');
+
+statement ok
+CALL create_policy('eu_writes', 'cw', 'true', with_check := 'region = ''eu''
+', permissive := false);
+
+statement error
+INSERT INTO cw VALUES (1, 'us');
+----
+new row violates row-level security policy for table "cw"
+
+statement ok
+INSERT INTO cw VALUES (1, 'eu');
+
+# SET integer_division turns `/` into integer division, and SET regex_match_operator_semantics =
+# 'full' turns `~` into a match of the whole string. Both act when SQL is parsed, and are settings
+# any connection may change for itself, or for every connection with SET GLOBAL. A policy holds
+# what its text meant when it was created: row 1 spends more than half its budget (3 / 5, but 0 in
+# integer division) and row 2 has an address at evil.com (which `~` finds, but does not match as a
+# whole). Table d goes through bound expressions, ds through rendered SQL.
+
+statement ok
+CREATE TABLE d (id INTEGER, spend INTEGER, budget INTEGER, email VARCHAR);
+
+statement ok
+INSERT INTO d VALUES (1, 3, 5, 'a@corp.example'), (2, 1, 5, 'user@evil.com'), (3, 1, 5, 'ok@corp.example');
+
+statement ok
+CREATE TABLE ds AS SELECT * FROM d;
+
+statement ok
+CALL enable_rls('d');
+
+statement ok
+CALL enable_rls('ds');
+
+statement ok
+CALL create_policy('all_rows', 'd', 'true');
+
+statement ok
+CALL create_policy('granted', 'ds', 'id IN (SELECT allowed FROM grants)');
+
+statement ok
+CALL create_policy('cap', 'd', 'spend / budget <= 0.5', permissive := false);
+
+statement ok
+CALL create_policy('cap', 'ds', 'spend / budget <= 0.5', permissive := false);
+
+statement ok
+CALL create_policy('blocklist', 'd', 'NOT (email ~ ''evil\.com'')', permissive := false);
+
+statement ok
+CALL create_policy('blocklist', 'ds', 'NOT (email ~ ''evil\.com'')', permissive := false);
+
+query I
+SELECT id FROM d;
+----
+3
+
+query I
+SELECT id FROM ds;
+----
+3
+
+statement ok
+SET integer_division = true;
+
+query I
+SELECT id FROM d;
+----
+3
+
+query I
+SELECT id FROM ds;
+----
+3
+
+statement ok
+RESET integer_division;
+
+statement ok
+SET regex_match_operator_semantics = 'full';
+
+query I
+SELECT id FROM d;
+----
+3
+
+query I
+SELECT id FROM ds;
+----
+3
+
+statement ok
+RESET regex_match_operator_semantics;
+
+statement ok
+SET GLOBAL integer_division = true;
+
+statement ok
+SET GLOBAL regex_match_operator_semantics = 'full';
+
+query I
+SELECT id FROM d;
+----
+3
+
+query I
+SELECT id FROM ds;
+----
+3
+
+statement ok
+RESET GLOBAL integer_division;
+
+statement ok
+RESET GLOBAL regex_match_operator_semantics;
+
+# The rows an UPDATE targets, under the same settings.
+
+statement ok
+SET integer_division = true;
+
+statement ok
+SET regex_match_operator_semantics = 'full';
+
+statement ok
+UPDATE d SET email = email || '.changed';
+
+statement ok
+UPDATE ds SET email = email || '.changed';
+
+statement ok
+RESET integer_division;
+
+statement ok
+RESET regex_match_operator_semantics;
+
+statement ok
+SET rls_bypass = true;
+
+query IT
+SELECT id, email FROM d ORDER BY id;
+----
+1	a@corp.example
+2	user@evil.com
+3	ok@corp.example.changed
+
+query IT
+SELECT id, email FROM ds ORDER BY id;
+----
+1	a@corp.example
+2	user@evil.com
+3	ok@corp.example.changed
+
+statement ok
+SET rls_bypass = false;
+
+# And a WITH CHECK, expression and rendered alike.
+
+statement ok
+CREATE TABLE dw (id INTEGER, spend INTEGER, budget INTEGER);
+
+statement ok
+CREATE TABLE dws (id INTEGER, spend INTEGER, budget INTEGER);
+
+statement ok
+CALL enable_rls('dw');
+
+statement ok
+CALL enable_rls('dws');
+
+statement ok
+CALL create_policy('cap', 'dw', 'true', with_check := 'spend / budget <= 0.5');
+
+statement ok
+CALL create_policy('cap', 'dws', 'true', with_check := 'spend / budget <= 0.5 AND id IN (SELECT allowed FROM grants)');
+
+statement ok
+SET integer_division = true;
+
+statement error
+INSERT INTO dw VALUES (1, 3, 5);
+----
+new row violates row-level security policy for table "dw"
+
+statement error
+INSERT INTO dws VALUES (1, 3, 5);
+----
+new row violates row-level security policy for table "dws"
+
+statement ok
+INSERT INTO dw VALUES (2, 1, 5);
+
+statement ok
+INSERT INTO dws VALUES (2, 1, 5);
+
+statement ok
+RESET integer_division;
+
+# A policy created while integer_division is set means the division its author wrote, whatever the
+# connections reading it later have set.
+
+statement ok
+SET integer_division = true;
+
+statement ok
+CREATE TABLE di (id INTEGER, spend INTEGER, budget INTEGER);
+
+statement ok
+INSERT INTO di VALUES (1, 3, 5), (2, 6, 5);
+
+statement ok
+CALL enable_rls('di');
+
+statement ok
+CALL create_policy('cap', 'di', 'spend / budget < 1');
+
+statement ok
+RESET integer_division;
+
+query I
+SELECT id FROM di;
+----
+1
+
+# SET scalar_subquery_error_on_multiple_rows = false makes a scalar subquery that returns several
+# rows answer with any one of them instead of failing. It acts when a query is bound, so the stored
+# text does not decide it; a policy's scalar subqueries count their own rows and fail on a second,
+# whatever the setting. alice is in two teams.
+
+statement ok
+CREATE TABLE membership (team VARCHAR, member VARCHAR);
+
+statement ok
+INSERT INTO membership VALUES ('a', 'alice'), ('b', 'alice'), ('c', 'carol');
+
+statement ok
+CREATE TABLE s (id INTEGER, team VARCHAR);
+
+statement ok
+INSERT INTO s VALUES (1, 'a'), (2, 'b'), (3, 'c');
+
+statement ok
+CALL enable_rls('s');
+
+statement ok
+CALL create_policy('team', 's', 'team = (SELECT team FROM membership WHERE member = getvariable(''me''))', with_check := 'team = (SELECT team FROM membership WHERE member = getvariable(''me''))');
+
+statement ok
+SET VARIABLE me = 'carol';
+
+query IT
+SELECT * FROM s;
+----
+3	c
+
+statement ok
+SET VARIABLE me = 'alice';
+
+statement error
+SELECT * FROM s;
+----
+a scalar subquery in a row-level security policy returned more than one row
+
+statement ok
+SET scalar_subquery_error_on_multiple_rows = false;
+
+statement error
+SELECT * FROM s;
+----
+a scalar subquery in a row-level security policy returned more than one row
+
+statement error
+INSERT INTO s VALUES (4, 'a');
+----
+a scalar subquery in a row-level security policy returned more than one row
+
+statement error
+UPDATE s SET id = id + 10;
+----
+a scalar subquery in a row-level security policy returned more than one row
+
+statement ok
+SET VARIABLE me = 'carol';
+
+query IT
+SELECT * FROM s;
+----
+3	c
+
+# Still one column, as a scalar subquery has to be.
+
+statement error
+CALL create_policy('two', 's', 'team = (SELECT team, member FROM membership LIMIT 1)');
+----
+Subquery returns 2 columns
+
+statement ok
+RESET scalar_subquery_error_on_multiple_rows;

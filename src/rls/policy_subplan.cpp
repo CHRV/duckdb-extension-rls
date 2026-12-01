@@ -84,7 +84,7 @@ void ReplaceScanWithPolicySubplan(PlannerExtensionInput &input, unique_ptr<Logic
 	auto sql = "SELECT " + RenderSelectList(get) + " FROM " + RLSQualifiedTableName(table) + " WHERE " +
 	           RenderPredicate(state, commands);
 
-	Parser parser(input.context.GetParserOptions());
+	Parser parser(RLSPolicyParserOptions(input.context));
 	parser.ParseQuery(sql);
 	if (parser.statements.size() != 1) {
 		throw InternalException("RLS policy sub-plan did not produce a single statement");

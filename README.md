@@ -70,6 +70,26 @@ actually ends up in the committed catalog - whichever direction that happens to 
 closes the same window with a lock on the table being altered; a plain transaction that never
 touches a policy is unaffected and never takes this one.
 
+A change to a table's row-level security also conflicts with a write to that table made by
+another transaction still open, in the way DuckDB has a write conflict with an `ALTER TABLE`: the
+write was planned against the policies in force when it was planned, and its rows would otherwise
+land after the change committed, unchecked by it. Neither waits. Whichever comes second is refused
+with a `TransactionException` - `Transaction conflict: cannot change row-level security on table
+"t": another transaction has written to it and has not committed yet`, or `cannot write to table
+"t": another transaction is changing its row-level security` - and can be retried once the first
+has committed or rolled back. In PostgreSQL the second would wait for the first's lock instead.
+
+- Only writes count - `INSERT`, `UPDATE`, `DELETE`, `MERGE INTO`, trigger bodies included. A read
+  runs on its transaction's snapshot, which holds nothing it could not already read.
+- A write counts from the moment it is planned until its transaction ends, so an `EXPLAIN` or a
+  `PREPARE` of one inside an open transaction holds its table until that transaction ends too.
+- A prepared statement run while nothing is protected is not planned again, and DuckDB says only
+  which databases it modifies: it holds every table of those.
+- A connection that may bypass has no check to miss, and holds nothing up. Nor does a transaction
+  that writes to a table and changes its policies itself, in either order.
+- `DROP TABLE` and a rename are not refused for a write still open: DuckDB lets them win, and the
+  write's own commit fails, as it does without the extension.
+
 The two statements reach the extension by different routes, which is visible in one place only.
 `CREATE POLICY` arrives through the ordinary parser extension: DuckDB's own grammar fails on it,
 hands the remaining tokens over, and the extension reports how many it consumed - so it composes
@@ -368,11 +388,15 @@ connection's included: every other query keeps running, and `DETACH` is the way 
 | `policy_dependencies.test` | What a policy reads cannot be dropped, redefined or taken over by an added column, bypass or not; no views or user macros |
 | `policy_rename.test` | Renaming a protected table, a table a policy reads, or a column, carries the policies across; `EXPLAIN`, `ROLLBACK`, reopening |
 | `rename_race.test` | A table renamed back and forth from one connection, read under both names from others |
+| `policy_drop.test` | Dropping a protected table or its schema drops its policies; `EXPLAIN`, `EXPLAIN ANALYZE`, `ROLLBACK`, a transaction that began before; `CREATE OR REPLACE` refused; a table another policy reads is not dropped, alone or with its schema |
+| `policy_drop_persistence.test` | The policies a drop released stay released after the database is reopened |
+| `policy_write_conflict.test` | A write and a change to the same table's row-level security, both still open, conflict, in either order; reads, other tables, bypassing connections and one transaction doing both are not held up; `DROP TABLE` and a rename still win over a write |
+| `policy_text.test` | A comment in a policy's text, and `integer_division`, `regex_match_operator_semantics` and `scalar_subquery_error_on_multiple_rows`, cannot change what it grants: reads, `UPDATE`/`DELETE` targets, `WITH CHECK` |
 | `policy_barrier.test` | An error a query's own expression raises cannot report a hidden value; the secure-view boundary |
 | `policy_name_resolution.test` | A policy's names against temp tables and macros, shadowing built-ins and operators, types, `search_path`, and a database attached under another alias |
 | `enforcement.test` | RETURNING, MERGE INTO / ON CONFLICT, per-scan commands, optimizer settings, PREPARE |
 | `optimizer_race.test` | The optimizer switched off and on from another connection while protected tables are read |
-| `optimizer_off/*.test` | Twenty-two of the files above replayed with the optimizer off for every connection |
+| `optimizer_off/*.test` | Twenty-five of the files above replayed with the optimizer off for every connection |
 | `bypass.test` | `rls_bypass` at session and global scope, and what it does and does not switch off |
 | `write_visibility.test` | A row the `SELECT` policies hide cannot be updated, deleted or returned |
 | `persistence.test` | Policies across a reopening, and what may not be done to the log |
@@ -549,6 +573,20 @@ read, against the table's own schema and its database's default schema only, nev
 connection's `search_path` or temp catalog, and with functions and types looked up among the
 built-ins first.
 
+Nor can a connection's settings change what a policy means. Its text is read with the creating
+connection's parser settings and written back from the parse, so `/` is stored as the division it
+resolved to, `~` as the regexp function it stood for, and a comment is not stored at all; a stored
+policy, and the SQL rendered from it, are then read with DuckDB's defaults for
+`integer_division`, `regex_match_operator_semantics` and the identifier case, whatever the reading
+connection has `SET`. `scalar_subquery_error_on_multiple_rows = false` acts when a query is bound
+instead, and would make a scalar subquery returning several rows answer with any one of them, so
+each scalar subquery of a policy is wrapped, when it is read, in one that counts its own rows and
+fails on a second:
+
+```
+Invalid Input Error: a scalar subquery in a row-level security policy returned more than one row
+```
+
 What this does not reach:
 
 - **A view or a user macro** is refused in a policy: DuckDB binds its body each time it is used,
@@ -585,6 +623,8 @@ applies.
 | `ALTER TABLE ... RENAME COLUMN` of a table another table's policy reads | always: that policy names the column inside a subquery |
 | `ALTER TABLE ... ADD COLUMN` on a table a policy reads | the new name is one the policy uses unqualified: `m.member = owner` would read `m.owner` |
 | `DROP SCHEMA ... CASCADE` | it holds something a policy of a table outside it reads |
+| `CREATE OR REPLACE TABLE` of a protected table | always: `DROP TABLE` it first, which drops its policies (below) |
+| `CREATE TABLE ... AS SELECT` under a name that still holds policies with no table | always: its rows would not go through their `WITH CHECK` |
 
 Columns no policy reads stay free, as does `ADD COLUMN` under any other name, `SET DEFAULT` and the
 like, and renames are followed rather than refused (below). These apply to bypassing connections
@@ -627,14 +667,35 @@ the table under its old name: the store remembers which table left, by its catal
 of that same table under the old name follows its policies to the new one. `rename_race.test`
 renames a table back and forth while other connections read it under both names.
 
-Renaming onto a name where row-level security still keeps state - a table dropped there kept its
-policies - is refused, since the two sets would merge.
+Renaming onto a name where row-level security still keeps state with no table - left by an earlier
+build's drop, or by a DuckDB without the extension - is refused, since the two sets would merge.
 
-Two differences from PostgreSQL remain. A protected table can still be dropped, and keeps its
-policies under its name, so a table created under it again is protected (see *Known gaps*); and a
-policy declared but not yet committed by another transaction is not seen, so what it reads can be
-dropped meanwhile - after which the policy no longer binds and its table refuses every query, which
-is the safe direction.
+One difference from PostgreSQL remains: a policy declared but not yet committed by another
+transaction is not seen, so what it reads can be dropped meanwhile - after which the policy no
+longer binds and its table refuses every query, which is the safe direction.
+
+### Dropping a table drops its policies
+
+In PostgreSQL a policy depends on its table, and `DROP TABLE` drops it too. So it is here: dropping
+a protected table, or the schema it is in, drops its policies and disables row-level security on it,
+in the same transaction, written to the log as `drop_policy()` and `disable_rls()` would write it.
+A table created under the name again starts unprotected, and `rls_tables()` says so. As with
+renames, this happens when the `DROP` runs: an `EXPLAIN`, a `PREPARE` never executed or a
+`ROLLBACK` leaves the policies in force, and it applies to bypassing connections too.
+
+A transaction that began before the drop committed still finds the table in its snapshot. Its
+policies are gone by then, so the store remembers the dropped table by its catalog oid, and that
+transaction reads it as denying every row rather than unfiltered.
+
+`CREATE OR REPLACE TABLE` of a protected table is refused rather than treated as a drop: DuckDB
+replaces the table inside the statement that creates it, where nothing can release the policies
+when it runs, and keeping them would put a table filled by a query no `WITH CHECK` saw under them.
+`DROP TABLE` it first. PostgreSQL has no `CREATE OR REPLACE TABLE`.
+
+Policies left under a name with no table - by an earlier build, which kept them on a drop, or by a
+DuckDB without the extension dropping the table - stay in force for a table created there, which
+errs towards denying rows. Such a table cannot be created from a query, whose rows would not go
+through their `WITH CHECK`; create it empty, and `DROP TABLE` it to release the name.
 
 ## Known gaps
 
@@ -660,9 +721,6 @@ is the safe direction.
 - **Policies are not catalog objects.** In PostgreSQL a policy is one, with the dependency tracking
   and `pg_dump` support that brings. Here it is a row in a table the extension maintains, which
   survives reopening the database but is not something the catalog knows about.
-- **Dropping a table does not drop its policies**, and now that they are written down, a table
-  recreated under the same name comes back protected across reopenings too. Release the name with
-  `drop_policy`. This errs towards denying rows.
 - **`TRUNCATE` behaves as a filtered `DELETE`**, removing only the rows the policies admit. PostgreSQL does not subject `TRUNCATE` to row security at all - it requires the table
   owner's privilege and empties the table. The difference is in the restrictive direction, but it
   is a difference.
@@ -717,9 +775,15 @@ and that a transaction changing no policy never takes the flag at all.
 (`load_extensions = false`), standing in for another build or plain DuckDB: the extension refuses
 those writes itself. It covers that a row this build does not understand still counts when the next
 sequence number is handed out, so a policy declared afterwards is not numbered before it; that a
-row with no sequence number reads as a damaged log rather than failing every query; that a
+row with no sequence number reads as a damaged log rather than failing every query, and so does
+one numbered below zero or with the largest number, which would leave every later change numbered
+below it and replayed before it; that a log with no number left refuses the next change rather
+than numbering it below the others; that a
 policy recorded unqualified, as an earlier build wrote it, keeps its meaning against a macro
-taking a built-in's name, a temporary table and the connection's `search_path`; that a
+taking a built-in's name, a temporary table, the connection's `search_path` and its parser settings,
+and with a line comment in it; that policies left under a name whose table was dropped from outside
+refuse a `CREATE TABLE ... AS SELECT` and a rename onto it, and protect a table created there
+empty, until it is dropped; that a
 view where the log goes reads as no policies and refuses declaring one until it is dropped; and
 that a log table this build cannot read fences off the tables of its own database only, bypassing
 connections included, with `DETACH` as the way out.
@@ -727,3 +791,7 @@ connections included, with `DETACH` as the way out.
 `test_prepared_ddl` prepares a `DROP` and a rename through the API, which SQL's `PREPARE` does not
 take for an `ALTER`, before any policy exists, and executes them once one does: the `DROP` of what
 the policy reads is refused and the rename carries the policy across, from a bypassing connection.
+It also prepares a `DROP` and a `CREATE OR REPLACE` of a table before it is protected: once it is,
+the replace is refused and the `DROP` drops its policies. And it runs an `INSERT` prepared while
+nothing is protected, which is then not planned again, in a transaction still open: enabling
+row-level security on its table is refused until that transaction ends.

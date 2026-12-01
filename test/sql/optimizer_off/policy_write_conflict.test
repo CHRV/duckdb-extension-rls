@@ -1,0 +1,10 @@
+# name: test/sql/optimizer_off/policy_write_conflict.test
+# description: policy_write_conflict.test with the optimizer switched off for every connection
+# group: [optimizer_off]
+
+statement ok
+SET GLOBAL enable_optimizer = false;
+
+include test/sql/policy_write_conflict.test
+
+include test/sql/optimizer_off/still_off.test_template

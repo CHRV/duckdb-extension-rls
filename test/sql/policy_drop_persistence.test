@@ -1,0 +1,72 @@
+# name: test/sql/policy_drop_persistence.test
+# description: Policies a DROP released stay released after the database is reopened
+# group: [sql]
+
+require rls
+
+load {TEST_DIR}/rls_policy_drop.db
+
+statement ok
+CREATE TABLE t (owner VARCHAR, payload VARCHAR);
+
+statement ok
+INSERT INTO t VALUES ('alice', 'a'), ('bob', 'b');
+
+statement ok
+CALL enable_rls('t');
+
+statement ok
+CALL create_policy('own', 't', 'owner = ''alice''');
+
+statement ok
+DROP TABLE t;
+
+statement ok
+CREATE TABLE t AS SELECT 'bob' AS owner, 'other' AS payload;
+
+restart
+
+query TT
+SELECT * FROM t;
+----
+bob	other
+
+query I
+SELECT count(*) FROM rls_policies();
+----
+0
+
+statement ok
+CREATE SCHEMA s;
+
+statement ok
+CREATE TABLE s.b (v INTEGER);
+
+statement ok
+CALL enable_rls('s.b');
+
+statement ok
+CALL create_policy('none', 's.b', 'false');
+
+statement ok
+DROP SCHEMA s CASCADE;
+
+statement ok
+CREATE SCHEMA s;
+
+statement ok
+CREATE TABLE s.b AS SELECT 1 AS v;
+
+restart
+
+query I
+SELECT count(*) FROM s.b;
+----
+1
+
+# The log still names them, so they are listed, with nothing left in force.
+query TTTI
+SELECT schema_name, table_name, rls_enabled, policy_count FROM rls_tables();
+----
+main	t	false	0
+s	b	false	0

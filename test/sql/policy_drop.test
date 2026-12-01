@@ -1,0 +1,259 @@
+# name: test/sql/policy_drop.test
+# description: Dropping a protected table drops its policies, as in PostgreSQL, and a table created under its name again starts unprotected
+# group: [sql]
+
+require rls
+
+statement ok
+CREATE TABLE t (owner VARCHAR, payload VARCHAR);
+
+statement ok
+INSERT INTO t VALUES ('alice', 'a'), ('bob', 'b');
+
+statement ok
+CALL enable_rls('t');
+
+statement ok
+CALL create_policy('own', 't', 'owner = getvariable(''me'')', with_check := 'owner = getvariable(''me'')');
+
+statement ok
+SET VARIABLE me = 'alice';
+
+# Replacing a protected table would put another under its policies with nothing to release them, and
+# CREATE TABLE ... AS SELECT writes its rows past every WITH CHECK. Dropping it is the way, and says
+# what happens to the policies.
+statement error
+CREATE OR REPLACE TABLE t AS SELECT 'bob' AS owner, 'forged' AS payload;
+----
+Cannot replace table
+
+statement error
+CREATE OR REPLACE TABLE T (owner VARCHAR, payload VARCHAR);
+----
+Drop it with DROP TABLE first, which drops its policies
+
+statement ok
+SET rls_bypass = true;
+
+statement error
+CREATE OR REPLACE TABLE t AS SELECT 'bob' AS owner, 'forged' AS payload;
+----
+Cannot replace table
+
+statement ok
+SET rls_bypass = false;
+
+# A drop that does not happen releases nothing: planned and not run, or rolled back.
+statement ok
+EXPLAIN DROP TABLE t;
+
+statement ok
+BEGIN;
+
+statement ok
+DROP TABLE t;
+
+query I
+SELECT count(*) FROM rls_tables() WHERE table_name = 't';
+----
+0
+
+statement ok
+ROLLBACK;
+
+query TT
+SELECT * FROM t;
+----
+alice	a
+
+query TI
+SELECT table_name, policy_count FROM rls_tables();
+----
+t	1
+
+# A transaction that began before the drop committed still finds the table in its snapshot. Its
+# policies are gone by then, so it reads the table as denying every row rather than unfiltered.
+statement ok con2
+BEGIN;
+
+query I con2
+SELECT count(*) FROM t;
+----
+0
+
+statement ok
+DROP TABLE T;
+
+query I con2
+SELECT count(*) FROM t;
+----
+0
+
+statement ok con2
+SET rls_bypass = true;
+
+query I con2
+SELECT count(*) FROM t;
+----
+2
+
+statement ok con2
+SET rls_bypass = false;
+
+statement ok con2
+COMMIT;
+
+statement error con2
+SELECT count(*) FROM t;
+----
+does not exist
+
+# Gone with the table, and the name is free: a table created there again starts unprotected, so its
+# rows are its creator's own business.
+query I
+SELECT count(*) FROM rls_tables();
+----
+0
+
+query I
+SELECT count(*) FROM rls_policies();
+----
+0
+
+statement ok
+CREATE TABLE t AS SELECT 'bob' AS owner, 'other' AS payload;
+
+query TT
+SELECT * FROM t;
+----
+bob	other
+
+# EXPLAIN ANALYZE runs the drop, so it releases the policies too.
+statement ok
+CREATE TABLE e (owner VARCHAR);
+
+statement ok
+CALL enable_rls('e');
+
+statement ok
+CALL create_policy('own', 'e', 'owner = getvariable(''me'')');
+
+statement ok
+EXPLAIN ANALYZE DROP TABLE e;
+
+query I
+SELECT count(*) FROM rls_policies();
+----
+0
+
+statement ok
+CREATE TABLE e AS SELECT 'bob' AS owner;
+
+query I
+SELECT count(*) FROM e;
+----
+1
+
+# DROP SCHEMA ... CASCADE takes the policies of every table in it, from a bypassing connection too.
+statement ok
+CREATE SCHEMA s;
+
+statement ok
+CREATE TABLE s.a (v INTEGER);
+
+statement ok
+CREATE TABLE s.b (v INTEGER);
+
+statement ok
+INSERT INTO s.b VALUES (1);
+
+statement ok
+CALL enable_rls('s.a');
+
+statement ok
+CALL enable_rls('s.b');
+
+statement ok
+CALL create_policy('none', 's.b', 'false');
+
+statement ok
+SET rls_bypass = true;
+
+statement ok
+DROP SCHEMA s CASCADE;
+
+statement ok
+SET rls_bypass = false;
+
+query I
+SELECT count(*) FROM rls_tables() WHERE schema_name = 's';
+----
+0
+
+statement ok
+CREATE SCHEMA s;
+
+statement ok
+CREATE TABLE s.b AS SELECT 1 AS v;
+
+query I
+SELECT count(*) FROM s.b;
+----
+1
+
+# A policy that reads another table of the same schema goes with it.
+statement ok
+CREATE TABLE s.a (owner VARCHAR);
+
+statement ok
+CALL enable_rls('s.a');
+
+statement ok
+CALL create_policy('reads_b', 's.a', 'owner IN (SELECT CAST(v AS VARCHAR) FROM s.b)');
+
+statement ok
+DROP SCHEMA s CASCADE;
+
+query I
+SELECT count(*) FROM rls_policies();
+----
+0
+
+# A table a policy of another table reads is still not dropped, alone or with its schema: the policy
+# would no longer bind.
+statement ok
+CREATE SCHEMA s;
+
+statement ok
+CREATE TABLE s.members (name VARCHAR);
+
+statement ok
+CREATE TABLE members (name VARCHAR);
+
+statement ok
+CREATE TABLE docs (owner VARCHAR);
+
+statement ok
+CALL enable_rls('docs');
+
+statement ok
+CALL create_policy('member', 'docs', 'owner IN (SELECT name FROM members UNION ALL SELECT name FROM s.members)');
+
+statement error
+DROP TABLE members;
+----
+depends on it
+
+statement error
+DROP SCHEMA s CASCADE;
+----
+depends on it
+
+statement ok
+DROP TABLE docs;
+
+statement ok
+DROP TABLE members;
+
+statement ok
+DROP SCHEMA s CASCADE;

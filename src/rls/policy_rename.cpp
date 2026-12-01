@@ -331,7 +331,7 @@ string Rewrite(ClientContext &context, const RLSTableKey &key, const RenameReque
 	if (expression.empty()) {
 		return expression;
 	}
-	auto parsed = Parser::ParseExpressionList(expression, context.GetParserOptions());
+	auto parsed = Parser::ParseExpressionList(expression, RLSPolicyParserOptions(context));
 	if (parsed.size() != 1) {
 		RefuseRename(context, policy, "its expression does not parse back");
 	}
@@ -362,8 +362,9 @@ void ExecuteRename(ClientContext &context, AlterInfo &info) {
 			}
 			if (request.kind == RenameKind::TABLE && key == request.NewKey() &&
 			    (listed.second.enabled || !listed.second.policies.empty())) {
-				// A table dropped under that name kept its policies there; renaming onto it would merge
-				// them with this table's, and a leftover permissive one would widen what it grants.
+				// State with no table under that name - left by an earlier build's drop, or by a DuckDB
+				// without the extension dropping it; renaming onto it would merge it with this table's,
+				// and a leftover permissive policy would widen what it grants.
 				throw DependencyException(StringUtil::Format(
 				    "Cannot rename %s to \"%s\": row-level security still keeps state under that name, from a "
 				    "table that had it before. Release it with drop_policy() and disable_rls() first.",
@@ -445,22 +446,24 @@ void ExecuteRename(ClientContext &context, AlterInfo &info) {
 		}
 	}
 
+	// The policies come out meaning what they meant, so a write planned under them and still open is
+	// not one to conflict with: see RLSTransactionState::Push.
 	for (auto &policy : affected) {
 		RLSOperation drop;
 		drop.type = RLSOperationType::DROP_POLICY;
 		drop.key = policy.key;
 		drop.policy_name = policy.before.name;
-		state.Push(context, std::move(drop));
+		state.Push(context, std::move(drop), false);
 	}
 	if (has_renamed_state && renamed_state.enabled) {
 		RLSOperation disable;
 		disable.type = RLSOperationType::DISABLE_TABLE;
 		disable.key = request.Key();
-		state.Push(context, std::move(disable));
+		state.Push(context, std::move(disable), false);
 		RLSOperation enable;
 		enable.type = RLSOperationType::ENABLE_TABLE;
 		enable.key = request.NewKey();
-		state.Push(context, std::move(enable));
+		state.Push(context, std::move(enable), false);
 		// Push holds the policy change by now, which is what ProtectRenamedTo requires.
 		RLSPolicyStore::Get(context).ProtectRenamedTo(request.NewKey());
 	}
@@ -475,7 +478,7 @@ void ExecuteRename(ClientContext &context, AlterInfo &info) {
 			add.key = request.NewKey();
 		}
 		add.policy = policy.after;
-		state.Push(context, std::move(add));
+		state.Push(context, std::move(add), false);
 	}
 }
 

@@ -285,6 +285,16 @@ static vector<RLSOperation> ReadLog(ClientContext &context, Catalog &catalog, Du
 				throw RLSDamagedLogException(catalog, "has a row with no sequence number");
 			}
 			auto seq = seq_value.GetValue<int64_t>();
+			// This extension numbers from 0 upwards, so a negative number was not written by it, and
+			// the largest one leaves no number for the next change: every later row would be stamped
+			// below it, and a row planted there would be replayed after - and win over - every change
+			// made from then on.
+			if (seq < 0 || seq == NumericLimits<int64_t>::Maximum()) {
+				throw RLSDamagedLogException(catalog,
+				                             "has a row with the sequence number %lld, outside the range "
+				                             "this extension numbers in",
+				                             (long long)seq);
+			}
 			last_seq = MaxValue(last_seq, seq);
 			RLSOperationType type;
 			if (!OperationFromString(chunk.GetValue(LOG_OPERATION, row).ToString(), type)) {

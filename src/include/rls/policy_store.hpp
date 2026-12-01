@@ -92,6 +92,30 @@ struct RLSRename {
 	idx_t table_oid = DConstants::INVALID_INDEX;
 };
 
+//! A protected table dropped by a committed transaction, remembered by the catalog oid of the table
+//! itself. See RLSPolicyStore::TryGetState.
+struct RLSDroppedTable {
+	RLSTableKey key;
+	idx_t table_oid = DConstants::INVALID_INDEX;
+};
+
+//! A table a transaction writes to or changes the row-level security of, by name and by the catalog
+//! oid of the table itself, which an ALTER - a rename included - keeps.
+struct RLSTableTarget {
+	RLSTableKey key;
+	idx_t table_oid = DConstants::INVALID_INDEX;
+
+	bool SameTable(const RLSTableTarget &other) const {
+		if (key.catalog_oid != other.key.catalog_oid) {
+			return false;
+		}
+		if (table_oid != DConstants::INVALID_INDEX && table_oid == other.table_oid) {
+			return true;
+		}
+		return key == other.key;
+	}
+};
+
 //! Applies one operation to a table state. Tolerant on purpose - validation belongs to
 //! RLSTransactionState::Push, and by commit time an operation has to land rather than throw
 //! halfway through a batch.
@@ -124,8 +148,10 @@ public:
 	static RLSPolicyStore &Get(DatabaseInstance &db);
 
 	//! Commits a batch of operations atomically, with the renames that moved policies across in
-	//! that transaction. Called from RLSTransactionState on COMMIT.
-	void Apply(const vector<RLSOperation> &operations, const vector<RLSRename> &renames = {});
+	//! that transaction and the protected tables it dropped. Called from RLSTransactionState on
+	//! COMMIT.
+	void Apply(const vector<RLSOperation> &operations, const vector<RLSRename> &renames = {},
+	           const vector<RLSDroppedTable> &drops = {});
 
 	//! Committed state of a table, whether or not RLS is enabled on it. Returns false when the
 	//! table was never registered. Read through RLSTransactionState rather than directly, so that
@@ -204,6 +230,25 @@ public:
 	//! renaming transaction sees its own pending operations on top, which give the real state.
 	void ProtectRenamedTo(const RLSTableKey &key);
 
+	//! A write and a change to a table's row-level security, made by two transactions that are both
+	//! open, conflict, as DuckDB has a write conflict with an ALTER TABLE made by another transaction:
+	//! the write was planned against the policies one of them commits over, and its rows would land
+	//! after that commit unchecked by them. Neither waits for the other; the second to come is refused
+	//! with a TransactionException, as DuckDB refuses a conflicting transaction, and can be retried
+	//! once the first has committed or rolled back. Transactions are told apart by connection id.
+	//!
+	//! Registers `writer` as writing to `target` until ReleaseWrites. Throws when another connection
+	//! holds an uncommitted change to its row-level security.
+	void RegisterWrite(const RLSTableTarget &target, idx_t writer);
+	//! The same for a write whose tables are not known, only its database: a prepared statement run
+	//! without being planned again. It conflicts with a change to any table of that database.
+	void RegisterDatabaseWrite(idx_t catalog_oid, idx_t writer);
+	//! Forgets what `writer` registered, at the end of its transaction.
+	void ReleaseWrites(idx_t writer);
+	//! Marks `target` as having its row-level security changed by `changer`, which holds the policy
+	//! change, until EndPolicyChange. Throws when another connection has an uncommitted write to it.
+	void MarkPolicyChange(const RLSTableTarget &target, idx_t changer);
+
 	//! Records that this instance has seen a policy log on disk, whether by finding one at load time
 	//! or by creating one to append to. Called from policy_persistence.cpp, which is the only code
 	//! that ever finds or creates the log.
@@ -249,9 +294,21 @@ private:
 	atomic<bool> policy_change_in_progress {false};
 	//! See ProtectRenamedTo. Guarded by store_lock.
 	vector<RLSTableKey> renamed_to;
+	//! See RegisterWrite. Guarded by store_lock; an entry per table and connection.
+	vector<pair<RLSTableTarget, idx_t>> writes;
+	//! See RegisterDatabaseWrite. Guarded by store_lock; catalog oid and connection.
+	vector<pair<idx_t, idx_t>> database_writes;
+	//! See MarkPolicyChange. Guarded by store_lock, and emptied by EndPolicyChange, which runs after
+	//! Apply: until the change is in the store, a write planned against the store would miss it.
+	vector<RLSTableTarget> changing;
+	idx_t changing_connection = DConstants::INVALID_INDEX;
 	//! See TryGetState. Guarded by store_lock; an entry goes once anything is filed under its old name
 	//! again.
 	vector<RLSRename> renamed_away;
+	//! See TryGetState. Guarded by store_lock. Never pruned: an oid is not handed out again within
+	//! the instance, so an entry can only ever match the table that was dropped, and there is one per
+	//! protected table dropped.
+	vector<RLSDroppedTable> dropped;
 	//! Monotone for the life of the instance: never cleared, not on DETACH and not when the
 	//! transaction that created a log rolls back. Clearing it on rollback would need to distinguish
 	//! "this instance's only sighting of a log was undone" from "some other transaction also saw one

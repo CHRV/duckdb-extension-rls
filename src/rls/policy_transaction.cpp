@@ -1,5 +1,7 @@
 #include "rls/policy_transaction.hpp"
 
+#include "duckdb/catalog/catalog.hpp"
+#include "duckdb/catalog/catalog_entry/table_catalog_entry.hpp"
 #include "duckdb/common/mutex.hpp"
 #include "duckdb/common/exception.hpp"
 #include "duckdb/common/exception/transaction_exception.hpp"
@@ -36,7 +38,23 @@ RLSTableState RLSTransactionState::VisibleState(ClientContext &context, const RL
 	return state;
 }
 
-void RLSTransactionState::Push(ClientContext &context, RLSOperation op) {
+//! The table a policy change is about, by oid too when this transaction can see it.
+static RLSTableTarget ChangedTable(ClientContext &context, const RLSTableKey &key) {
+	RLSTableTarget target;
+	target.key = key;
+	auto database = RLSFindDatabase(context, key.catalog_oid);
+	if (database) {
+		auto table = Catalog::GetEntry<TableCatalogEntry>(
+		    context, QualifiedName(database->GetName(), Identifier(key.schema), Identifier(key.table)),
+		    OnEntryNotFound::RETURN_NULL);
+		if (table) {
+			target.table_oid = table->oid;
+		}
+	}
+	return target;
+}
+
+void RLSTransactionState::Push(ClientContext &context, RLSOperation op, bool conflicts_with_writes) {
 	// Every path that changes a policy or switches RLS on a table funnels through here: the four
 	// management functions and both statement forms.
 
@@ -69,6 +87,9 @@ void RLSTransactionState::Push(ClientContext &context, RLSOperation op) {
 			    "has committed or rolled back.");
 		}
 		holds_policy_change = true;
+	}
+	if (conflicts_with_writes) {
+		RLSPolicyStore::Get(context).MarkPolicyChange(ChangedTable(context, op.key), context.GetConnectionId());
 	}
 
 	bool known = false;
@@ -116,8 +137,39 @@ bool RLSTransactionState::TryGetEnabledState(ClientContext &context, TableCatalo
 	return TryGetEnabledState(context, RLSTableKeyFor(table), table.oid, result);
 }
 
+void RLSTransactionState::RegisterWrite(ClientContext &context, TableCatalogEntry &table) {
+	if (MayBypass()) {
+		return;
+	}
+	RLSTableTarget target;
+	target.key = RLSTableKeyFor(table);
+	target.table_oid = table.oid;
+	RLSPolicyStore::Get(context).RegisterWrite(target, context.GetConnectionId());
+	registered_writes = true;
+}
+
+void RLSTransactionState::RegisterDatabaseWrite(ClientContext &context, idx_t catalog_oid) {
+	if (MayBypass()) {
+		return;
+	}
+	RLSPolicyStore::Get(context).RegisterDatabaseWrite(catalog_oid, context.GetConnectionId());
+	registered_writes = true;
+}
+
+void RLSTransactionState::ReleaseWrites(ClientContext &context) {
+	if (!registered_writes) {
+		return;
+	}
+	RLSPolicyStore::Get(context).ReleaseWrites(context.GetConnectionId());
+	registered_writes = false;
+}
+
 void RLSTransactionState::RecordRename(RLSRename rename) {
 	pending_renames.push_back(std::move(rename));
+}
+
+void RLSTransactionState::RecordDrop(RLSDroppedTable drop) {
+	pending_drops.push_back(std::move(drop));
 }
 
 bool RLSTransactionState::TryGetEnabledState(ClientContext &context, const RLSTableKey &key, idx_t table_oid,
@@ -311,6 +363,23 @@ RebindQueryInfo RLSTransactionState::OnRebindPreparedStatement(ClientContext &co
 	if (protecting_anything) {
 		return RebindQueryInfo::ATTEMPT_TO_REBIND;
 	}
+	// Run as prepared, a write is not planned again, so the enforcement pass does not register it.
+	// Its plan has no checks in it - nothing was protected when this query began - so a policy change
+	// committed while it runs would leave its rows unchecked; registering its databases is what makes
+	// the two conflict. The tables it writes are not at hand here, only the databases it modifies.
+	if (current_rebind == RebindQueryInfo::DO_NOT_REBIND &&
+	    !info.prepared_statement.properties.modified_databases.empty()) {
+		for (auto &modified : info.prepared_statement.properties.modified_databases) {
+			RegisterDatabaseWrite(context, modified.second.identity.catalog_oid);
+		}
+		// Registered first, then asked afresh, as the enforcement pass registers before it reads: a
+		// change committed in full since QueryBegin, past the registration it would have conflicted
+		// with, is in the store by now, and the plan is made again under it. No other change can
+		// start on these databases until this transaction ends.
+		if (TablesProtected(context)) {
+			return RebindQueryInfo::ATTEMPT_TO_REBIND;
+		}
+	}
 	// A DROP, ALTER or CREATE OR REPLACE is checked against what the policies read, and a rename
 	// planned to carry them across, when it is planned - for a bypassing connection too, which the
 	// line above lets through. One prepared before a policy existed has to be planned again.
@@ -341,22 +410,29 @@ void RLSTransactionState::TransactionCommit(MetaTransaction &, ClientContext &co
 	pending.clear();
 	auto renames = std::move(pending_renames);
 	pending_renames.clear();
-	if (!operations.empty() || !renames.empty()) {
-		RLSPolicyStore::Get(context).Apply(operations, renames);
+	auto drops = std::move(pending_drops);
+	pending_drops.clear();
+	if (!operations.empty() || !renames.empty() || !drops.empty()) {
+		RLSPolicyStore::Get(context).Apply(operations, renames, drops);
 	}
 	// Released after Apply, not before: the lock's whole job is to keep a second transaction from
 	// validating against this instance's committed state until this one has actually landed in it.
+	// That goes for the tables it marks as changing too: a write planned before Apply would read the
+	// state from before the change.
 	ReleasePolicyChange(context);
+	ReleaseWrites(context);
 }
 
 void RLSTransactionState::TransactionRollback(MetaTransaction &, ClientContext &context, optional_ptr<ErrorData>) {
 	pending.clear();
 	pending_renames.clear();
+	pending_drops.clear();
 	// The same release as TransactionCommit, so that a transaction which pushed a change and then
 	// rolled back frees the next one to proceed. A connection destroyed mid-transaction is covered
 	// without any destructor here: TransactionContext::~TransactionContext rolls back an active
 	// transaction, which calls this like any other rollback would.
 	ReleasePolicyChange(context);
+	ReleaseWrites(context);
 }
 
 } // namespace duckdb

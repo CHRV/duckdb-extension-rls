@@ -14,6 +14,7 @@
 #pragma once
 
 #include "duckdb.hpp"
+#include "duckdb/parser/parser_options.hpp"
 
 namespace duckdb {
 
@@ -33,6 +34,8 @@ enum class RLSNameResolution : uint8_t {
 	//! recorded before names were qualified - is looked up in the table's own schema and its
 	//! database's default schema, with no connection's search_path involved, and functions and types
 	//! among the built-ins first, so that a macro created since cannot take a built-in's place.
+	//! Each scalar subquery is also wrapped so that it fails on a second row, whatever the
+	//! connection's scalar_subquery_error_on_multiple_rows says.
 	RECORDED
 };
 
@@ -50,6 +53,12 @@ struct RLSPolicyNames {
 string RLSQualifyPolicyExpression(ClientContext &context, const string &expression, Catalog &table_catalog,
                                   const string &table_schema, RLSNameResolution resolution,
                                   optional_ptr<RLSPolicyNames> names = nullptr);
+
+//! The options a stored policy, or SQL rendered from one, is parsed with: the connection's, except
+//! for the settings that change what an expression means - integer_division,
+//! regex_match_operator_semantics and the identifier case - which are DuckDB's defaults. A
+//! connection's SET would otherwise change what every policy it is subject to grants.
+ParserOptions RLSPolicyParserOptions(ClientContext &context);
 
 //! The expression as rls_policies() shows it: built-ins without their system.main qualification and
 //! operators written as operators, the way DuckDB shows a view's SQL. Every other name keeps its

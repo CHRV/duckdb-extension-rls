@@ -223,29 +223,18 @@ DROP TABLE acl.membership;
 statement ok
 ALTER TABLE t DROP COLUMN owner;
 
-# Dropping a protected table is still allowed: its policies are kept under its name, and a table
-# created under it again is protected by them, writes included.
+# Dropping a protected table is allowed, and drops its policies with it: a table created under its
+# name again starts unprotected. policy_drop.test has the rest.
 statement ok
 DROP TABLE u;
 
 statement ok
 CREATE TABLE u (owner VARCHAR, code VARCHAR);
 
-statement error
-INSERT INTO u VALUES ('alice', '100');
-----
-violates row-level security policy
-
-statement ok
-SET rls_bypass = true;
-
 statement ok
 INSERT INTO u VALUES ('bob', '5'), ('alice', '100');
-
-statement ok
-SET rls_bypass = false;
 
 query T
 SELECT string_agg(owner ORDER BY owner) FROM u;
 ----
-bob
+alice,bob

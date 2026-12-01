@@ -1,0 +1,298 @@
+# name: test/sql/policy_write_conflict.test
+# description: A write and a change to the same table's row-level security, both uncommitted in two transactions, conflict: the second is refused, as DuckDB refuses a conflicting transaction, instead of rows landing unchecked by policies committed after they were planned
+# group: [sql]
+
+require rls
+
+# First, with nothing protected anywhere: a prepared statement is then run without being planned
+# again, so it is its database that counts as written.
+statement ok
+CREATE TABLE u (owner VARCHAR);
+
+statement ok con2
+PREPARE add_u AS INSERT INTO u VALUES ('bob');
+
+statement ok con2
+BEGIN;
+
+statement ok con2
+EXECUTE add_u;
+
+statement error
+CALL enable_rls('u');
+----
+Transaction conflict: cannot change row-level security on table "u"
+
+statement ok con2
+COMMIT;
+
+statement ok
+CALL enable_rls('u');
+
+query I
+SELECT count(*) FROM u;
+----
+0
+
+statement ok
+CREATE TABLE t (owner VARCHAR, payload VARCHAR);
+
+statement ok
+INSERT INTO t VALUES ('alice', 'a'), ('bob', 'b');
+
+statement ok
+SET VARIABLE me = 'alice';
+
+statement ok con2
+SET VARIABLE me = 'alice';
+
+# A write first: the change is refused, by every spelling, until the write's transaction ends.
+statement ok con2
+BEGIN;
+
+statement ok con2
+INSERT INTO t VALUES ('bob', 'planned before the policy');
+
+statement error
+CALL enable_rls('t');
+----
+Transaction conflict: cannot change row-level security on table "t"
+
+statement error
+ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+----
+Transaction conflict
+
+statement error
+CREATE POLICY own ON t USING (owner = getvariable('me'));
+----
+Transaction conflict
+
+statement ok con2
+COMMIT;
+
+statement ok
+CALL enable_rls('t');
+
+statement ok
+CALL create_policy('own', 't', 'owner = getvariable(''me'')', with_check := 'owner = getvariable(''me'')');
+
+# The row was written before the policies, as a row inserted before enable_rls always is.
+query T
+SELECT payload FROM t ORDER BY payload;
+----
+a
+
+# A change first: writes to the table are refused until it commits or rolls back; reads are not.
+statement ok
+BEGIN;
+
+statement ok
+CALL drop_policy('own', 't');
+
+statement ok
+CALL create_policy('own', 't', 'owner = getvariable(''me'') OR owner = ''shared''', with_check := 'owner = getvariable(''me'')');
+
+statement error con2
+INSERT INTO t VALUES ('alice', 'during');
+----
+Transaction conflict: cannot write to table "t"
+
+statement error con2
+UPDATE t SET payload = 'during';
+----
+Transaction conflict
+
+statement error con2
+DELETE FROM t;
+----
+Transaction conflict
+
+query T con2
+SELECT payload FROM t;
+----
+a
+
+statement ok
+COMMIT;
+
+statement error con2
+INSERT INTO t VALUES ('bob', 'after');
+----
+new row violates row-level security policy
+
+statement ok con2
+INSERT INTO t VALUES ('alice', 'after');
+
+# A rolled back write, and a write that failed, are released like a committed one.
+statement ok con2
+BEGIN;
+
+statement ok con2
+DELETE FROM t WHERE payload = 'after';
+
+statement ok con2
+ROLLBACK;
+
+statement ok
+CALL create_policy('again', 't', 'true', permissive := false);
+
+statement error con2
+INSERT INTO t VALUES ('bob', 'refused');
+----
+new row violates row-level security policy
+
+statement ok
+CALL drop_policy('again', 't');
+
+# One transaction may do both, in either order.
+statement ok
+BEGIN;
+
+statement ok
+INSERT INTO t VALUES ('alice', 'mine');
+
+statement ok
+CALL create_policy('mine', 't', 'true', command := 'SELECT');
+
+statement ok
+INSERT INTO t VALUES ('alice', 'mine too');
+
+statement ok
+COMMIT;
+
+# 'mine' lets every row be read.
+query T
+SELECT payload FROM t ORDER BY payload;
+----
+a
+after
+b
+mine
+mine too
+planned before the policy
+
+# A connection that may bypass has no check to miss, and does not hold anything up.
+statement ok con2
+SET rls_bypass = true;
+
+statement ok con2
+BEGIN;
+
+statement ok con2
+INSERT INTO t VALUES ('bob', 'bypassed');
+
+statement ok
+CALL drop_policy('mine', 't');
+
+statement ok con2
+COMMIT;
+
+statement ok con2
+SET rls_bypass = false;
+
+# Nor are other tables held up.
+statement ok
+CREATE TABLE other (v INTEGER);
+
+statement ok con2
+BEGIN;
+
+statement ok con2
+INSERT INTO other VALUES (1);
+
+statement ok
+CALL create_policy('unrelated', 't', 'true', command := 'DELETE');
+
+statement ok con2
+COMMIT;
+
+# A write counts from when it is planned: an EXPLAIN of one in an open transaction holds its table.
+# So do a MERGE INTO and the body of a trigger.
+statement ok
+CREATE TABLE e (v INTEGER);
+
+statement ok
+CREATE TABLE src (v INTEGER);
+
+statement ok
+CREATE TABLE fired (v INTEGER);
+
+statement ok
+CREATE TRIGGER copy_src AFTER INSERT ON src FOR EACH ROW INSERT INTO fired VALUES (NEW.v);
+
+statement ok con2
+BEGIN;
+
+statement ok con2
+EXPLAIN INSERT INTO e VALUES (1);
+
+statement ok con2
+MERGE INTO other USING (SELECT 2 AS v) s ON other.v = s.v WHEN NOT MATCHED THEN INSERT VALUES (s.v);
+
+statement ok con2
+INSERT INTO src VALUES (3);
+
+statement error
+CALL enable_rls('e');
+----
+Transaction conflict: cannot change row-level security on table "e"
+
+statement error
+CALL enable_rls('other');
+----
+Transaction conflict: cannot change row-level security on table "other"
+
+statement error
+CALL enable_rls('fired');
+----
+Transaction conflict: cannot change row-level security on table "fired"
+
+statement ok con2
+COMMIT;
+
+statement ok
+CALL enable_rls('fired');
+
+# DROP TABLE and a rename win over a write still open, as they do in DuckDB without the extension:
+# the write's commit is what fails.
+statement ok con2
+BEGIN;
+
+statement ok con2
+INSERT INTO t VALUES ('alice', 'never');
+
+statement ok
+ALTER TABLE t RENAME TO t2;
+
+statement error con2
+COMMIT;
+----
+Failed to commit
+
+query T
+SELECT payload FROM t2 ORDER BY payload;
+----
+a
+after
+mine
+mine too
+
+statement ok con2
+BEGIN;
+
+statement ok con2
+INSERT INTO t2 VALUES ('alice', 'never');
+
+statement ok
+DROP TABLE t2;
+
+statement error con2
+COMMIT;
+----
+dropped by a different transaction
+
+query I
+SELECT count(*) FROM rls_policies();
+----
+0

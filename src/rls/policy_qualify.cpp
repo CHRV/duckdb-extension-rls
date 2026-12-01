@@ -510,11 +510,51 @@ void StripBuiltinQualification(ParsedExpression &expr) {
 	                                            [&](ParsedExpression &child) { StripBuiltinQualification(child); });
 }
 
+//! A scalar subquery that returns several rows is an error in DuckDB, unless the querying connection
+//! has SET scalar_subquery_error_on_multiple_rows = false, in which case it answers with any one of
+//! them - and a policy would grant on whichever came first. Each one is wrapped so that it counts its
+//! own rows and fails on a second, whatever the setting: an ungrouped aggregate always returns
+//! exactly one row, which the setting does not apply to. first(COLUMNS(*)) keeps a subquery of two
+//! columns the error it was. The names are written qualified, as the walk above would have.
+unique_ptr<SelectStatement> GuardedScalarSubquery(ClientContext &context, unique_ptr<SelectStatement> subquery) {
+	Parser parser(RLSPolicyParserOptions(context));
+	parser.ParseQuery("SELECT CASE WHEN system.main.count_star() > 1 THEN system.main.error('a scalar subquery in a "
+	                  "row-level security policy returned more than one row') ELSE system.main.first(COLUMNS(*)) "
+	                  "END FROM (SELECT 1) AS __rls_single");
+	auto guard = unique_ptr_cast<SQLStatement, SelectStatement>(std::move(parser.statements[0]));
+	auto &from = guard->node->Cast<SelectNode>().from_table;
+	from->Cast<SubqueryRef>().subquery = std::move(subquery);
+	return guard;
+}
+
+void GuardScalarSubqueries(ClientContext &context, ParsedExpression &expr) {
+	if (expr.GetExpressionClass() == ExpressionClass::SUBQUERY) {
+		auto &subquery = expr.Cast<SubqueryExpression>();
+		ParsedExpressionIterator::EnumerateQueryNodeChildren(
+		    *subquery.SubqueryMutable()->node,
+		    [&](unique_ptr<ParsedExpression> &child) { GuardScalarSubqueries(context, *child); }, [](TableRef &) {});
+		if (subquery.GetSubqueryType() == SubqueryType::SCALAR) {
+			subquery.SubqueryMutable() = GuardedScalarSubquery(context, std::move(subquery.SubqueryMutable()));
+		}
+	}
+	ParsedExpressionIterator::EnumerateChildren(
+	    expr, [&](ParsedExpression &child) { GuardScalarSubqueries(context, child); });
+}
+
 } // namespace
+
+ParserOptions RLSPolicyParserOptions(ClientContext &context) {
+	auto options = context.GetParserOptions();
+	ParserOptions defaults;
+	options.identifier_case_mode = defaults.identifier_case_mode;
+	options.integer_division = defaults.integer_division;
+	options.regex_match_operator_semantics = defaults.regex_match_operator_semantics;
+	return options;
+}
 
 string RLSDisplayPolicyExpression(ClientContext &context, const string &expression) {
 	try {
-		auto parsed = Parser::ParseExpressionList(expression, context.GetParserOptions());
+		auto parsed = Parser::ParseExpressionList(expression, RLSPolicyParserOptions(context));
 		if (parsed.size() != 1) {
 			return expression;
 		}
@@ -529,7 +569,12 @@ string RLSDisplayPolicyExpression(ClientContext &context, const string &expressi
 string RLSQualifyPolicyExpression(ClientContext &context, const string &expression, Catalog &table_catalog,
                                   const string &table_schema, RLSNameResolution resolution,
                                   optional_ptr<RLSPolicyNames> names) {
-	auto parsed = Parser::ParseExpressionList(expression, context.GetParserOptions());
+	// At creation the text is read the way its author's connection reads SQL, and what it meant is
+	// then written down in a form no setting changes: `/` as a call to the function it resolved to,
+	// `~` as the regexp function it stood for. A stored policy is read with DuckDB's defaults.
+	auto options =
+	    resolution == RLSNameResolution::AT_CREATION ? context.GetParserOptions() : RLSPolicyParserOptions(context);
+	auto parsed = Parser::ParseExpressionList(expression, options);
 	if (parsed.size() != 1) {
 		throw BinderException("RLS policy expression must be a single expression, got %llu in '%s'",
 		                      (uint64_t)parsed.size(), expression);
@@ -537,6 +582,9 @@ string RLSQualifyPolicyExpression(ClientContext &context, const string &expressi
 	PolicyNameQualifier qualifier(context, table_catalog, resolution,
 	                              BuildSearchPath(context, table_catalog, table_schema, resolution), expression, names);
 	qualifier.VisitExpression(*parsed[0]);
+	if (resolution == RLSNameResolution::RECORDED) {
+		GuardScalarSubqueries(context, *parsed[0]);
+	}
 	return parsed[0]->ToString();
 }
 

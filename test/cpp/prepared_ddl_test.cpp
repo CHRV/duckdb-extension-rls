@@ -66,6 +66,42 @@ int main() {
 		      Count(con, "SELECT count(*) FROM rls_tables() WHERE table_name = 't3'") == 0);
 	}
 
+	printf("\n-- a DROP and a replace of a protected table, prepared before it was protected\n");
+	{
+		Runs(con, "SET rls_bypass = false");
+		Runs(con, "CREATE TABLE u (id INTEGER, owner VARCHAR)");
+		Runs(con, "INSERT INTO u VALUES (1, 'alice'), (2, 'bob')");
+		auto drop = con.Prepare("DROP TABLE u");
+		auto replace = con.Prepare("CREATE OR REPLACE TABLE u AS SELECT 3 AS id, 'bob' AS owner");
+		Check("the statements prepare", !drop->HasError() && !replace->HasError());
+		Runs(con, "CALL enable_rls('u')");
+		Runs(con, "CALL create_policy('own', 'u', 'owner = ''alice''')");
+		Check("replacing it is refused", ExecuteFailsWith(*replace, "Cannot replace table memory.main.u"));
+		Check("the DROP drops its policies",
+		      !drop->Execute()->HasError() &&
+		          Count(con, "SELECT count(*) FROM rls_policies() WHERE table_name = 'u'") == 0);
+		Runs(con, "CREATE TABLE u AS SELECT 3 AS id, 'bob' AS owner");
+		Check("a table created under the name again is unprotected", Count(con, "SELECT count(*) FROM u") == 1);
+	}
+
+	printf("\n-- an INSERT prepared while nothing is protected, run in a transaction still open\n");
+	{
+		// A database of its own: with nothing protected anywhere, the execution is not planned again.
+		DuckDB fresh(nullptr);
+		Connection admin(fresh);
+		Connection writer(fresh);
+		Runs(admin, "CREATE TABLE v (owner VARCHAR)");
+		auto insert = writer.Prepare("INSERT INTO v VALUES ('bob')");
+		Check("the INSERT prepares", !insert->HasError());
+		Runs(writer, "BEGIN");
+		Check("it runs", !insert->Execute()->HasError());
+		Check("enabling row-level security meanwhile is refused",
+		      FailsWith(admin, "CALL enable_rls('v')", "Transaction conflict"));
+		Runs(writer, "COMMIT");
+		Check("and goes through once the write has committed", Runs(admin, "CALL enable_rls('v')"));
+		Check("the next run is planned again, and refused by a table with no policy", insert->Execute()->HasError());
+	}
+
 	printf("\n%s\n", failures == 0 ? "all checks passed" : "FAILURE");
 	return failures == 0 ? 0 : 1;
 }

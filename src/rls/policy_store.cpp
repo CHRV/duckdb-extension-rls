@@ -5,6 +5,7 @@
 #include "duckdb/catalog/catalog.hpp"
 #include "duckdb/catalog/catalog_entry/schema_catalog_entry.hpp"
 #include "duckdb/common/exception.hpp"
+#include "duckdb/common/exception/transaction_exception.hpp"
 #include "duckdb/common/string_util.hpp"
 #include "duckdb/main/attached_database.hpp"
 #include "duckdb/main/database.hpp"
@@ -14,6 +15,7 @@
 #include "duckdb/planner/binder.hpp"
 #include "duckdb/planner/expression/bound_cast_expression.hpp"
 #include "duckdb/planner/expression_binder.hpp"
+#include "rls/policy_qualify.hpp"
 
 namespace duckdb {
 
@@ -106,8 +108,12 @@ void RLSPolicyStore::RecomputeEnabledTables() {
 	enabled_tables = enabled;
 }
 
-void RLSPolicyStore::Apply(const vector<RLSOperation> &operations, const vector<RLSRename> &renames) {
+void RLSPolicyStore::Apply(const vector<RLSOperation> &operations, const vector<RLSRename> &renames,
+                           const vector<RLSDroppedTable> &drops) {
 	lock_guard<mutex> guard(store_lock);
+	for (auto &drop : drops) {
+		dropped.push_back(drop);
+	}
 	for (auto &operation : operations) {
 		renamed_away.erase(std::remove_if(renamed_away.begin(), renamed_away.end(),
 		                                  [&](const RLSRename &rename) { return rename.from == operation.key; }),
@@ -242,7 +248,15 @@ void RLSPolicyStore::UpdateKnownCount() {
 
 int64_t RLSPolicyStore::ReserveLogSequence(idx_t oid) {
 	lock_guard<mutex> guard(store_lock);
-	auto sequence = loaded_catalogs[oid]++;
+	auto &next = loaded_catalogs[oid];
+	// ReadLog refuses a log whose rows leave no number above them, so this is reached only by a log
+	// that has handed out every other one. Refused rather than wrapped round: a number below the
+	// ones already written would be replayed before them, and the change undone at the next open.
+	if (next == NumericLimits<int64_t>::Maximum()) {
+		throw InvalidInputException("the row-level security policy log of this database has no sequence number "
+		                            "left to give a new policy change");
+	}
+	auto sequence = next++;
 	UpdateKnownCount();
 	return sequence;
 }
@@ -276,8 +290,83 @@ void RLSPolicyStore::EndPolicyChange() {
 	{
 		lock_guard<mutex> guard(store_lock);
 		renamed_to.clear();
+		changing.clear();
+		changing_connection = DConstants::INVALID_INDEX;
 	}
 	policy_change_in_progress = false;
+}
+
+void RLSPolicyStore::RegisterWrite(const RLSTableTarget &target, idx_t writer) {
+	lock_guard<mutex> guard(store_lock);
+	if (changing_connection != writer) {
+		for (auto &changed : changing) {
+			if (changed.SameTable(target)) {
+				throw TransactionException(
+				    "Transaction conflict: cannot write to table \"%s\": another transaction is changing its "
+				    "row-level security and has not committed yet. Retry once it has committed or rolled back.",
+				    target.key.table);
+			}
+		}
+	}
+	for (auto &write : writes) {
+		if (write.second == writer && write.first.SameTable(target)) {
+			return;
+		}
+	}
+	writes.emplace_back(target, writer);
+}
+
+void RLSPolicyStore::RegisterDatabaseWrite(idx_t catalog_oid, idx_t writer) {
+	lock_guard<mutex> guard(store_lock);
+	if (changing_connection != writer) {
+		for (auto &changed : changing) {
+			if (changed.key.catalog_oid == catalog_oid) {
+				throw TransactionException(
+				    "Transaction conflict: cannot write to table \"%s\": another transaction is changing its "
+				    "row-level security and has not committed yet. Retry once it has committed or rolled back.",
+				    changed.key.table);
+			}
+		}
+	}
+	for (auto &write : database_writes) {
+		if (write.first == catalog_oid && write.second == writer) {
+			return;
+		}
+	}
+	database_writes.emplace_back(catalog_oid, writer);
+}
+
+void RLSPolicyStore::ReleaseWrites(idx_t writer) {
+	lock_guard<mutex> guard(store_lock);
+	writes.erase(std::remove_if(writes.begin(), writes.end(),
+	                            [&](const pair<RLSTableTarget, idx_t> &write) { return write.second == writer; }),
+	             writes.end());
+	database_writes.erase(std::remove_if(database_writes.begin(), database_writes.end(),
+	                                     [&](const pair<idx_t, idx_t> &write) { return write.second == writer; }),
+	                      database_writes.end());
+}
+
+void RLSPolicyStore::MarkPolicyChange(const RLSTableTarget &target, idx_t changer) {
+	lock_guard<mutex> guard(store_lock);
+	auto conflict = [&]() {
+		throw TransactionException(
+		    "Transaction conflict: cannot change row-level security on table \"%s\": another transaction has "
+		    "written to it and has not committed yet, and its rows would land unchecked by the change. Retry once "
+		    "it has committed or rolled back.",
+		    target.key.table);
+	};
+	for (auto &write : writes) {
+		if (write.second != changer && write.first.SameTable(target)) {
+			conflict();
+		}
+	}
+	for (auto &write : database_writes) {
+		if (write.second != changer && write.first == target.key.catalog_oid) {
+			conflict();
+		}
+	}
+	changing.push_back(target);
+	changing_connection = changer;
 }
 
 void RLSPolicyStore::ProtectRenamedTo(const RLSTableKey &key) {
@@ -312,6 +401,18 @@ bool RLSPolicyStore::TryGetState(const RLSTableKey &key_p, RLSTableState &result
 				break;
 			}
 			followed = true;
+		}
+	}
+	// A transaction that began before a protected table was dropped still finds it in its snapshot,
+	// while its policies have been released: refuse it rather than read it unprotected. A table
+	// created under the name since is another oid, and is not affected.
+	if (table_oid != DConstants::INVALID_INDEX) {
+		for (auto &drop : dropped) {
+			if (drop.table_oid == table_oid && (drop.key == key || drop.key == key_p)) {
+				result = RLSTableState();
+				result.enabled = true;
+				return true;
+			}
 		}
 	}
 	// Ahead of what is filed under the name: a rename onto it is only allowed when nothing is kept
@@ -394,7 +495,7 @@ BoundRLSExpression BindRLSExpression(ClientContext &context, const string &expre
 		column_names.emplace_back(name);
 	}
 	auto column_types = columns.GetColumnTypes();
-	auto parsed = Parser::ParseExpressionList(expression, context.GetParserOptions());
+	auto parsed = Parser::ParseExpressionList(expression, RLSPolicyParserOptions(context));
 	if (parsed.size() != 1) {
 		throw BinderException("RLS policy expression must be a single expression, got %llu in '%s'",
 		                      (uint64_t)parsed.size(), expression);

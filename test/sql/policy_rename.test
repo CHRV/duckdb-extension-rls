@@ -223,8 +223,9 @@ SELECT string_agg(secret ORDER BY secret) FROM v4;
 ----
 mine
 
-# A table dropped under a name leaves its policies there; renaming another table onto that name
-# would merge the two sets.
+# A dropped table takes its policies with it, so renaming another table onto its name brings only
+# that table's own. (A name where state was left behind without a table - by an earlier build, or a
+# DuckDB without the extension - refuses the rename: test_log_planting.)
 statement ok
 CREATE TABLE gone (owner VARCHAR);
 
@@ -237,17 +238,25 @@ CALL create_policy('wide', 'gone', 'true');
 statement ok
 DROP TABLE gone;
 
-statement error
+statement ok
 ALTER TABLE v4 RENAME TO gone;
+
+query T
+SELECT string_agg(secret ORDER BY secret) FROM gone;
 ----
-row-level security still keeps state under that name
+mine
+
+query T
+SELECT string_agg(policy_name ORDER BY policy_name) FROM rls_policies() WHERE table_name = 'gone';
+----
+also,by_owner
 
 # A bypassing connection's rename is followed too: what moves is the policies, not anyone's access.
 statement ok
 SET rls_bypass = true;
 
 statement ok
-ALTER TABLE v4 RENAME TO v5;
+ALTER TABLE gone RENAME TO v5;
 
 statement ok
 SET rls_bypass = false;

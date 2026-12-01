@@ -12,6 +12,7 @@
 #include "duckdb/planner/operator/logical_update.hpp"
 #include "rls/policy_functions.hpp"
 #include "rls/policy_predicate.hpp"
+#include "rls/policy_qualify.hpp"
 #include "rls/policy_subplan.hpp"
 
 namespace duckdb {
@@ -71,7 +72,7 @@ void GuardWriteSourceWithCheckSubplan(PlannerExtensionInput &input, LogicalOpera
                                       const vector<unique_ptr<Expression>> &new_row) {
 	auto sql = "SELECT (" + RenderCheckPredicate(state, command) + ") FROM " + RLSQualifiedTableName(table);
 
-	Parser parser(input.context.GetParserOptions());
+	Parser parser(RLSPolicyParserOptions(input.context));
 	parser.ParseQuery(sql);
 	if (parser.statements.size() != 1) {
 		throw InternalException("RLS check sub-plan did not produce a single statement");

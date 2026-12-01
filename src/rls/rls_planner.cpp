@@ -10,6 +10,7 @@
 #include "duckdb/planner/operator/logical_filter.hpp"
 #include "duckdb/planner/operator/logical_delete.hpp"
 #include "duckdb/planner/operator/logical_get.hpp"
+#include "duckdb/planner/operator/logical_insert.hpp"
 #include "duckdb/planner/operator/logical_create.hpp"
 #include "duckdb/planner/operator/logical_create_index.hpp"
 #include "duckdb/planner/operator/logical_create_table.hpp"
@@ -24,6 +25,7 @@
 #include "rls/policy_dependencies.hpp"
 #include "rls/policy_persistence.hpp"
 #include "rls/policy_predicate.hpp"
+#include "rls/policy_drop.hpp"
 #include "rls/policy_rename.hpp"
 #include "rls/policy_store.hpp"
 #include "rls/policy_subplan.hpp"
@@ -524,6 +526,31 @@ static void ApplyRLSToQueryPlan(PlannerExtensionInput &input, unique_ptr<Logical
 	}
 }
 
+//! Registers every table the plan writes to, trigger bodies included, as written by this transaction;
+//! see RLSPolicyStore::RegisterWrite. Before the enforcement pass reads any of their states: from
+//! here until this transaction ends, no other one can change them.
+static void RegisterWrites(ClientContext &context, RLSTransactionState &transaction, LogicalOperator &plan) {
+	switch (plan.type) {
+	case LogicalOperatorType::LOGICAL_INSERT:
+		transaction.RegisterWrite(context, plan.Cast<LogicalInsert>().table);
+		break;
+	case LogicalOperatorType::LOGICAL_UPDATE:
+		transaction.RegisterWrite(context, plan.Cast<LogicalUpdate>().table);
+		break;
+	case LogicalOperatorType::LOGICAL_DELETE:
+		transaction.RegisterWrite(context, plan.Cast<LogicalDelete>().table);
+		break;
+	case LogicalOperatorType::LOGICAL_MERGE_INTO:
+		transaction.RegisterWrite(context, plan.Cast<LogicalMergeInto>().table);
+		break;
+	default:
+		break;
+	}
+	for (auto &child : plan.children) {
+		RegisterWrites(context, transaction, *child);
+	}
+}
+
 //! Some statements scan a table to maintain physical structures rather than to hand rows to a
 //! user. Filtering those would corrupt the structure - an index built over the rows one session
 //! happens to see would be wrong for every other session - so RLS stays out of the way, exactly
@@ -600,6 +627,12 @@ static void RLSPostBindEntryPoint(PlannerExtensionInput &input, BoundStatement &
 		root_slot = RLSPlanPolicyFollowedRename(input, std::move(root.Cast<LogicalAlter>().info));
 		return;
 	}
+	if (root.type == LogicalOperatorType::LOGICAL_DROP && RLSIsPolicyReleasingDrop(*root.Cast<LogicalDrop>().info) &&
+	    !transaction_state.List(input.context).empty()) {
+		// The same for what a drop releases.
+		root_slot = RLSPlanPolicyReleasingDrop(input, std::move(root.Cast<LogicalDrop>().info));
+		return;
+	}
 	if (IsMaintenancePlan(root)) {
 		return;
 	}
@@ -611,6 +644,7 @@ static void RLSPostBindEntryPoint(PlannerExtensionInput &input, BoundStatement &
 	//
 	// No try/catch here on purpose: swallowing an error would turn a broken policy into an
 	// unfiltered table scan.
+	RegisterWrites(input.context, transaction_state, *plan);
 	// The write checks go first: completing the row an update checks means adding columns to the
 	// scan that feeds it, which the read filter is about to wrap behind a projection of its own.
 	ApplyRLSWriteChecks(input, transaction_state, plan);

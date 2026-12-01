@@ -259,11 +259,53 @@ void CheckDrop(ClientContext &context, RLSTransactionState &state, LogicalDrop &
 	RefuseIfUsed(context, CollectDependencies(context, state), object, "drop " + Describe(object));
 }
 
+//! A table created where row-level security keeps state. Replacing a protected table would put
+//! another table under its policies without a drop to release them, and a CREATE TABLE ... AS SELECT
+//! there would come out protected by policies left by a table that had the name before - an earlier
+//! build's drop, or one by a DuckDB without the extension - holding rows no WITH CHECK saw.
+void CheckCreateTableOverState(ClientContext &context, RLSTransactionState &state, LogicalCreateTable &create) {
+	auto &info = create.info->Base();
+	RLSTableKey key;
+	key.catalog_oid = create.schema.ParentCatalog().GetOid();
+	key.schema = create.schema.name.GetIdentifierName();
+	key.table = info.GetQualifiedName().Name().GetIdentifierName();
+	bool has_state = false;
+	for (auto &listed : state.List(context)) {
+		// By name, the way the catalog compares them, and not by the spelling the key was filed under.
+		if (listed.first.catalog_oid == key.catalog_oid && Identifier(listed.first.schema) == create.schema.name &&
+		    Identifier(listed.first.table) == info.GetQualifiedName().Name() &&
+		    (listed.second.enabled || !listed.second.policies.empty())) {
+			has_state = true;
+			key = listed.first;
+		}
+	}
+	if (!has_state) {
+		return;
+	}
+	auto existing = Catalog::GetEntry<TableCatalogEntry>(
+	    context, QualifiedName(create.schema.ParentCatalog().GetName(), create.schema.name, Identifier(key.table)),
+	    OnEntryNotFound::RETURN_NULL);
+	if (existing && info.on_conflict == OnCreateConflict::REPLACE_ON_CONFLICT) {
+		throw DependencyException(StringUtil::Format(
+		    "Cannot replace table %s: row-level security is enabled on it or it has policies. Drop it with DROP "
+		    "TABLE first, which drops its policies, and create it again.",
+		    RLSTableKeyName(context, key)));
+	}
+	if (!existing && !create.children.empty()) {
+		throw DependencyException(StringUtil::Format(
+		    "Cannot create table %s from a query: row-level security still keeps state under that name, from a "
+		    "table that had it before, and the rows would not go through its WITH CHECK. Create the table first "
+		    "and insert the rows, or create it and drop it to release that state.",
+		    RLSTableKeyName(context, key)));
+	}
+}
+
 void CheckCreateOrReplace(ClientContext &context, RLSTransactionState &state, LogicalOperator &plan) {
 	optional_ptr<CreateInfo> info;
 	optional_ptr<SchemaCatalogEntry> schema;
 	if (plan.type == LogicalOperatorType::LOGICAL_CREATE_TABLE) {
 		auto &create = plan.Cast<LogicalCreateTable>();
+		CheckCreateTableOverState(context, state, create);
 		info = &create.info->Base();
 		schema = &create.schema;
 	} else {

@@ -17,8 +17,18 @@ public:
 	static RLSTransactionState &Get(ClientContext &context);
 
 	//! Records an operation after validating it against what this transaction can see. Throws when
-	//! the operation is not valid (duplicate policy name, dropping a policy that is not there).
-	void Push(ClientContext &context, RLSOperation op);
+	//! the operation is not valid (duplicate policy name, dropping a policy that is not there), and,
+	//! unless `conflicts_with_writes` is false, when another open transaction has written to the table:
+	//! see RLSPolicyStore::RegisterWrite. A DROP TABLE and a rename that carries the policies across
+	//! pass false: DuckDB lets those win over a concurrent write, which then fails on its own, or lands
+	//! under the very policies it was planned with.
+	void Push(ClientContext &context, RLSOperation op, bool conflicts_with_writes = true);
+	//! Registers that this transaction writes to a table, before the enforcement pass reads that
+	//! table's state for the write. A connection that may bypass has no check to miss and registers
+	//! nothing.
+	void RegisterWrite(ClientContext &context, TableCatalogEntry &table);
+	//! The same for a prepared statement run without being planned again, by database.
+	void RegisterDatabaseWrite(ClientContext &context, idx_t catalog_oid);
 
 	//! The state of a table as this transaction sees it: committed state plus its own pending
 	//! changes. Returns false when RLS is not enabled for the table - which includes a table this
@@ -31,6 +41,9 @@ public:
 	//! Records that this transaction renamed a table its policies were carried across with, for the
 	//! store to remember once it commits.
 	void RecordRename(RLSRename rename);
+	//! Records that this transaction dropped a protected table and released its policies, for the
+	//! store to remember once it commits.
+	void RecordDrop(RLSDroppedTable drop);
 	//! Every known table, with pending changes applied, for introspection.
 	vector<pair<RLSTableKey, RLSTableState>> List(ClientContext &context);
 
@@ -94,9 +107,12 @@ private:
 	//! destructor of its own: TransactionContext::~TransactionContext rolls back an active
 	//! transaction, which fires TransactionRollback like any other rollback would.
 	void ReleasePolicyChange(ClientContext &context);
+	//! Forgets the writes this transaction registered, if any, on commit or rollback.
+	void ReleaseWrites(ClientContext &context);
 
 	vector<RLSOperation> pending;
 	vector<RLSRename> pending_renames;
+	vector<RLSDroppedTable> pending_drops;
 	//! Policy expressions as RLSQualifyPolicyExpression rewrote them for the query in progress, keyed
 	//! by database, schema and the recorded text. Cleared at QueryBegin, since what an unqualified
 	//! name of a policy recorded before qualification resolves to can change between queries.
@@ -136,6 +152,8 @@ private:
 	//! committed or rolled back, which is the same shape as holding a lock in PostgreSQL and is the
 	//! transaction still being alive rather than anything leaking.
 	bool holds_policy_change = false;
+	//! Whether this transaction has registered a write; see RegisterWrite.
+	bool registered_writes = false;
 	//! The bypass-check generation this connection last reconciled its own rls_bypass value against.
 	//! Compared to RLSPolicyStore::GetBypassCheckGeneration() at the top of QueryBegin; see
 	//! RLSForgetSessionBypassSetting for what a mismatch means and why it is corrected there.

@@ -103,9 +103,8 @@ SELECT count(*) FROM main.t;
 ----
 1
 
-# Policies are keyed by name, so dropping a table does not drop its policies: a table recreated
-# under the same name comes back protected. That errs on the side of denying rows, and the way to
-# release a name is to drop the policy explicitly.
+# Dropping a table drops its policies with it, as in PostgreSQL: a table created again under the
+# same name starts unprotected, and says so in rls_tables().
 statement ok
 CALL create_policy('dept_10_again', 's2.t', 'dept = 10');
 
@@ -120,30 +119,16 @@ DROP TABLE s2.t;
 statement ok
 CREATE TABLE s2.t (id INTEGER, dept INTEGER);
 
-# The inherited policy is in force straight away, so it also governs what may be written.
-statement error
-INSERT INTO s2.t VALUES (8, 10), (9, 20);
-----
-violates row-level security policy
-
 statement ok
-INSERT INTO s2.t VALUES (8, 10);
+INSERT INTO s2.t VALUES (8, 10), (9, 20);
 
 query II
 SELECT id, dept FROM s2.t ORDER BY id;
 ----
 8	10
+9	20
 
-statement ok
-CALL drop_policy('dept_10_again', 's2.t');
-
-statement ok
-CALL disable_rls('s2.t');
-
-statement ok
-INSERT INTO s2.t VALUES (9, 20), (10, 30);
-
-query I
-SELECT count(*) FROM s2.t;
+query TI
+SELECT rls_enabled, policy_count FROM rls_tables() WHERE schema_name = 's2' AND table_name = 't';
 ----
-3
+false	0
